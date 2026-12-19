@@ -7,11 +7,6 @@ use soroban_sdk::{
 // ── Storage keys ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[path = "nonexistent_skip.rs"]
-#[cfg(any())]
-mod contract_tests;
-
-#[cfg(test)]
 mod error_variant_tests;
 
 #[cfg(test)]

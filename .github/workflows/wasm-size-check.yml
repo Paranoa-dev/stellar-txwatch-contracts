@@ -19,6 +19,10 @@ jobs:
   wasm-size:
     name: Check WASM binary sizes
     runs-on: ubuntu-latest
+    # Need write permission to post PR comments (#631).
+    permissions:
+      contents: read
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v4
@@ -28,26 +32,138 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Build WASM binaries
+      - name: Build WASM binaries (PR / current)
         run: cargo build --release --target wasm32-unknown-unknown
 
-      - name: Check binary sizes
+      - name: Check binary sizes and collect metrics
+        id: size_check
         run: |
           # Budget: 200 KB per contract (see WASM_SIZE_LIMIT_KB above).
           LIMIT=$(( ${{ env.WASM_SIZE_LIMIT_KB }} * 1024 ))
           FAILED=0
+          REPORT=""
 
           for wasm in target/wasm32-unknown-unknown/release/*.wasm; do
             SIZE=$(stat -c%s "$wasm")
             SIZE_KB=$(( SIZE / 1024 ))
             echo "$wasm: ${SIZE_KB}KB"
+            REPORT="${REPORT}${wasm##*/}: ${SIZE_KB}KB (${SIZE} bytes)\n"
             if [ "$SIZE" -gt "$LIMIT" ]; then
               echo "ERROR: $wasm exceeds budget of ${{ env.WASM_SIZE_LIMIT_KB }}KB (actual: ${SIZE_KB}KB)"
               FAILED=1
             fi
           done
 
+          # Save sizes for the diff comment step.
+          printf "%s" "$REPORT" > /tmp/wasm_sizes_current.txt
+
           if [ "$FAILED" -eq 1 ]; then
             echo "WASM size exceeds ${{ env.WASM_SIZE_LIMIT_KB }} KB budget!"
             exit 1
           fi
+
+      # Build the base branch to get the "before" sizes (#631).
+      # Only runs on pull_request events; push events skip the diff comment.
+      - name: Fetch and build base branch WASM (for size diff)
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch origin ${{ github.base_ref }} --depth=1
+          git worktree add /tmp/base-branch FETCH_HEAD
+          cd /tmp/base-branch
+          cargo build --release --target wasm32-unknown-unknown 2>/dev/null || true
+
+          REPORT_BASE=""
+          for wasm in target/wasm32-unknown-unknown/release/*.wasm; do
+            [ -f "$wasm" ] || continue
+            SIZE=$(stat -c%s "$wasm")
+            SIZE_KB=$(( SIZE / 1024 ))
+            REPORT_BASE="${REPORT_BASE}${wasm##*/}: ${SIZE_KB}KB (${SIZE} bytes)\n"
+          done
+          printf "%s" "$REPORT_BASE" > /tmp/wasm_sizes_base.txt
+
+      - name: Post WASM size diff comment on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea  # v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+
+            // Parse a sizes file into a map of filename -> bytes.
+            function parseSizes(text) {
+              const map = {};
+              for (const line of text.split('\n')) {
+                const m = line.match(/^(.+):\s+\d+KB\s+\((\d+)\s+bytes\)/);
+                if (m) map[m[1].trim()] = parseInt(m[2], 10);
+              }
+              return map;
+            }
+
+            const currentText = fs.existsSync('/tmp/wasm_sizes_current.txt')
+              ? fs.readFileSync('/tmp/wasm_sizes_current.txt', 'utf8') : '';
+            const baseText = fs.existsSync('/tmp/wasm_sizes_base.txt')
+              ? fs.readFileSync('/tmp/wasm_sizes_base.txt', 'utf8') : '';
+
+            const current = parseSizes(currentText);
+            const base    = parseSizes(baseText);
+
+            const allFiles = [...new Set([...Object.keys(current), ...Object.keys(base)])].sort();
+            const limitBytes = ${{ env.WASM_SIZE_LIMIT_KB }} * 1024;
+
+            let rows = '';
+            for (const file of allFiles) {
+              const cur  = current[file];
+              const prev = base[file];
+              const curKB  = cur  != null ? (cur  / 1024).toFixed(1)  : 'N/A';
+              const prevKB = prev != null ? (prev / 1024).toFixed(1) : 'N/A';
+
+              let delta = '';
+              if (cur != null && prev != null) {
+                const diff = cur - prev;
+                const sign = diff >= 0 ? '+' : '';
+                delta = `${sign}${(diff / 1024).toFixed(1)} KB`;
+              } else if (cur != null) {
+                delta = '*(new)*';
+              } else {
+                delta = '*(removed)*';
+              }
+
+              const overBudget = cur != null && cur > limitBytes ? ' ⚠️ over budget' : '';
+              rows += `| \`${file}\` | ${prevKB} KB | ${curKB} KB | ${delta}${overBudget} |\n`;
+            }
+
+            const body = [
+              '## 📦 WASM Size Report',
+              '',
+              `Budget: **${{ env.WASM_SIZE_LIMIT_KB }} KB** per contract.`,
+              '',
+              '| Contract | Base (KB) | PR (KB) | Delta |',
+              '|---|---|---|---|',
+              rows.trimEnd(),
+              '',
+              `_Triggered by commit ${context.sha.slice(0, 7)}_`,
+            ].join('\n');
+
+            // Find and update an existing bot comment, or create a new one.
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(
+              c => c.user.type === 'Bot' && c.body.startsWith('## 📦 WASM Size Report')
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner:      context.repo.owner,
+                repo:       context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner:        context.repo.owner,
+                repo:         context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
