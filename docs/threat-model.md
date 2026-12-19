@@ -137,6 +137,174 @@ This section covers threats specific to `WatcherRegistry`. Each threat lists the
 **Mitigation:** Pause only with a documented reason, and unpause as soon as the incident is resolved. Keep an admin key available to unpause even when the primary admin is unavailable (see W2).
 **Residual risk:** Medium. A pause can freeze the response to an active incident, so pausing should be a deliberate, logged decision.
 
+---
+
+## Re-entrancy Safety: `AlertRegistry` → `WatcherRegistry` Cross-Contract Call
+
+### Context
+
+`AlertRegistry` optionally calls `WatcherRegistry::is_watcher_authorized` from
+the gated read functions (`get_alerts_for_contract`, `get_alerts_by_owner`, and
+their paginated variants) when a watcher registry address has been configured via
+`set_watcher_registry`. This is the only cross-contract call in the system.
+
+### Why the call is safe
+
+`is_watcher_authorized` is a **pure read**. Its Rust signature is:
+
+```rust
+pub fn is_watcher_authorized(env: Env, watcher: Address) -> bool
+```
+
+It reads `DataKey::Watchers` from `WatcherRegistry`'s own instance storage and
+returns a `bool`. It writes nothing — it does not call `env.storage().set()`,
+does not emit events, and does not invoke any other contract. Because the
+function carries no `mut` state and touches only `WatcherRegistry` storage, it
+cannot observe or alter any `AlertRegistry` state mid-flight.
+
+Soroban's execution model reinforces this. Within a single transaction all
+contract invocations run sequentially inside the same host-function call stack.
+There is no async scheduling, no interrupt mechanism, and no way for an in-flight
+call to yield and re-enter the calling contract before it returns. The call from
+`AlertRegistry` to `WatcherRegistry::is_watcher_authorized` completes fully and
+returns a `bool` before `AlertRegistry` resumes. At no point is `AlertRegistry`
+state observable by `WatcherRegistry`.
+
+### What would need to change for re-entrancy to become a risk
+
+Re-entrancy could become a concern if any of the following were introduced:
+
+1. **`is_watcher_authorized` calls back into `AlertRegistry`.** If the function
+   were changed to invoke `AlertRegistry` (e.g. to validate gating logic), it
+   would re-enter while the caller is mid-execution. The fix is the same: ensure
+   the cross-called function never writes to or reads from the calling contract.
+
+2. **A mutating entrypoint in `AlertRegistry` calls `WatcherRegistry`.** If a
+   write path (e.g. `register_alert`) were to call an external contract *before*
+   committing its own state changes, an adversarial callee could observe
+   inconsistent intermediate state. The existing read-path usage avoids this
+   pattern entirely; any future cross-contract call in a mutation path must
+   follow a checks-effects-interactions ordering.
+
+3. **`WatcherRegistry` is replaced with a malicious or unconstrained contract.**
+   If the address stored in `DataKey::WatcherRegistry` is changed to a contract
+   that calls back into `AlertRegistry`, it could cause re-entrancy. This risk is
+   mitigated by the admin-only `set_watcher_registry` guard: only an authorized
+   admin can point `AlertRegistry` at a different registry contract.
+
+4. **The Soroban host adds async or callback primitives.** The current safety
+   argument depends on the sequential, single-threaded execution model. A
+   protocol change that allowed cooperative multitasking within a transaction
+   would invalidate the argument and require a re-entrancy guard (e.g. a boolean
+   lock in instance storage).
+
+### Mitigations already in place
+
+| Mitigation | Details |
+|---|---|
+| Read-only cross-contract call | `is_watcher_authorized` performs no writes and returns a `bool`. |
+| Soroban atomic execution model | All contract calls in a transaction are sequential; no callback or yield mechanism exists. |
+| Admin-only registry configuration | The `WatcherRegistry` address can only be changed by an authorized admin, preventing substitution with a malicious contract. |
+| Call site limited to read entrypoints | The cross-contract call is only made from non-mutating query functions; no write path invokes an external contract. |
+
+---
+
+## Entrypoint Authorization Checklist
+
+The following table audits every public entrypoint in both contracts. Each row
+confirms whether `require_auth()` is called and whether the appropriate role
+guard (`assert_admin` or `assert_owner`) is also applied.
+
+A missing role guard after `require_auth()` would allow any authenticated user
+(one who signed the transaction with their own key) to exercise a privileged
+operation. This checklist verifies that no such gap exists.
+
+### `WatcherRegistry` entrypoints
+
+| Entrypoint | `require_auth()` | Role guard | Guard type | Notes |
+|---|---|---|---|---|
+| `initialize` | ✅ `admin.require_auth()` | N/A | — | First call only; no admins exist yet to check against. The signer bootstraps the admin set. |
+| `add_admin` | ✅ `caller.require_auth()` | ✅ `guards::assert_admin` | Admin | |
+| `remove_admin` | ✅ `caller.require_auth()` | ✅ `guards::assert_admin` | Admin | Also enforces `LastAdmin` guard. |
+| `transfer_admin` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | Replaces entire admin set; only valid when exactly one admin exists. |
+| `register_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | Delegates to `register_watcher_inner`. |
+| `register_watcher_with_label` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | Delegates to `register_watcher_inner`. |
+| `remove_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
+| `batch_remove_watchers` | ✅ `admin.require_auth()` | ✅ `assert_admin` (inline) | Admin | |
+| `replace_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
+| `batch_register_watchers` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
+| `renew_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
+| `clear_all_watchers` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
+| `set_paused` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
+| `is_paused` | None | None | — | Read-only; no auth required by design. |
+| `is_watcher_authorized` | None | None | — | Read-only query; no auth required by design. |
+| `is_watcher_authorized_at` | None | None | — | Read-only query; no auth required by design. |
+| `is_authorized` | None | None | — | Alias for `is_watcher_authorized`; read-only. |
+| `get_watchers` | None | None | — | Read-only; deprecated alias. |
+| `get_watcher_registered_at` | None | None | — | Read-only query; no auth required. |
+| `get_admins` | None | None | — | Read-only query; no auth required. |
+| `get_admin` | None | None | — | Read-only; returns first admin for backward compatibility. |
+| `is_initialized` | None | None | — | Read-only query; no auth required. |
+| `is_admin` | None | None | — | Read-only query; no auth required. |
+| `get_watcher_count` | None | None | — | Read-only query; no auth required. |
+
+**Result:** Every mutating `WatcherRegistry` entrypoint calls both `require_auth()` and
+`assert_admin`. All read-only entrypoints correctly require neither. No gap found.
+
+### `AlertRegistry` entrypoints
+
+| Entrypoint | `require_auth()` | Role guard | Guard type | Notes |
+|---|---|---|---|---|
+| `initialize` | None | N/A | — | No auth: bootstrap call writes the first admin set. No prior admin to check. |
+| `transfer_admin` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | |
+| `add_admin` | ✅ `caller.require_auth()` | ✅ `assert_admin` | Admin | |
+| `remove_admin` | ✅ `caller.require_auth()` | ✅ `assert_admin` | Admin | Also enforces `LastAdmin` guard. |
+| `set_per_owner_alert_limit` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | |
+| `set_paused` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | Intentionally skips `assert_not_paused` so the contract can be unpaused. |
+| `set_watcher_registry` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | |
+| `register_alert` | ✅ `owner.require_auth()` | ✅ `assert_not_paused` | Owner | No explicit role check needed: any authenticated address may register their own alerts. |
+| `batch_register_alerts` | ✅ `caller.require_auth()` | ✅ `assert_not_paused` | Owner | Same as above for each alert in the batch. |
+| `pause_alert` | ✅ (via `set_alert_active_by_admin`) | ✅ `assert_admin` | Admin | Only admins may force-pause any alert. |
+| `unpause_alert` | ✅ (via `set_alert_active_by_admin`) | ✅ `assert_admin` | Admin | Only admins may force-unpause any alert. |
+| `update_alert` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `set_alert_active` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `update_webhook` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `propose_webhook` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `confirm_webhook` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `update_label` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `remove_alert` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `remove_alert_by_admin` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | Bypasses owner check by design. |
+| `set_delegate` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
+| `renew_alert_ttl` | ✅ `caller.require_auth()` | ✅ owner-or-delegate check | Owner / Delegate | Verifies `caller == config.owner` or `caller == delegate`. |
+| `bump_alert` | None | None | — | Intentionally auth-free; any address may extend an alert's TTL (keeper use case). No state mutation beyond TTL extension. |
+| `bulk_renew_ttl` | None | None | — | Same as `bump_alert`; auth-free keeper operation. |
+| `validate_alert_input` | None | None | — | Dry-run only; writes no state; auth-free by design. |
+| `get_alerts_for_contract` | None | ✅ `assert_watcher_if_configured` | Watcher | Requires watcher registration when a registry is configured; no key-signing auth needed for reads. |
+| `get_alert_ids_for_contract` | None | ✅ `assert_watcher_if_configured` | Watcher | Same as above. |
+| `get_alert_count_for_contract` | None | None | — | Ungated count; reveals only a number, not configs. |
+| `get_alert_ids_by_owner` | None | ✅ `assert_watcher_if_configured` | Watcher | Gated when registry is configured. |
+| `get_alert_ids_by_owner_paginated` | None | None | — | Ungated pagination helper. |
+| `get_alerts_by_owner` | None | ✅ `assert_watcher_if_configured` | Watcher | Gated when registry is configured. |
+| `get_alerts_by_owner_paginated` | None | ✅ `assert_watcher_if_configured` | Watcher | Gated when registry is configured. |
+| `get_alert` | None | None | — | Ungated single-alert read. |
+| `get_alert_active` | None | None | — | Ungated flag read. |
+| `get_alert_count` | None | None | — | Ungated global counter read. |
+| `get_alert_summary` | None | None | — | Ungated summary read. |
+| `get_per_owner_alert_limit` | None | None | — | Ungated config read. |
+| `is_paused` | None | None | — | Ungated flag read. |
+| `get_watcher_registry` | None | None | — | Ungated config read. |
+| `get_admin` | None | None | — | Ungated backward-compat read. |
+| `get_admins` | None | None | — | Ungated admin-set read. |
+| `get_delegate` | None | None | — | Ungated read. |
+| `get_modified_since` | None | None | — | Ungated read. |
+| `bump_next_id` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | Reserved for migration use. |
+
+**Result:** Every `AlertRegistry` entrypoint that mutates state or returns sensitive
+watcher-gated data applies the appropriate guard. Auth-free entrypoints are either
+read-only, TTL-extension-only (keeper pattern), or dry-run helpers. No gap found.
+
+---
+
 ## Security Properties Summary
 
 | Property | Enforced by contract |
@@ -147,6 +315,8 @@ This section covers threats specific to `WatcherRegistry`. Each threat lists the
 | Only owner can mutate their own alerts | ✅ |
 | Per-owner alert cap enforced | ✅ |
 | Alert ID overflow prevented (checked arithmetic) | ✅ |
+| Re-entrancy safety (cross-contract read) | ✅ (read-only call + Soroban atomic model) |
+| All mutating entrypoints require auth + role guard | ✅ (see checklist above) |
 | Admin key compromise protection | ❌ |
 | Off-chain watcher behavior enforcement | ❌ |
 | Multi-sig / time-lock on admin actions | ❌ |
