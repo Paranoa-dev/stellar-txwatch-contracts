@@ -1,10 +1,13 @@
 #![no_std]
 #![warn(clippy::pedantic)]
-use soroban_sdk::{
-    contract, contractimpl, contracttype, contracterror, symbol_short, vec, Address, Env, Symbol, Vec,
-};
+
+use soroban_sdk::{contract, contractimpl, symbol_short, vec, Address, Env, String, Symbol, Vec};
 
 mod guards;
+mod storage;
+mod types;
+
+pub use types::{ContractError, DataKey, WatcherInfo};
 
 /// Number of ledgers to extend instance storage TTL by on each access.
 /// At ~5s per ledger this is roughly 30 days.
@@ -14,26 +17,28 @@ mod guards;
 /// keeps the whole registry from being archived during quiet periods. Alert
 /// data is written far more often and is stored per entry, so it uses a
 /// shorter TTL. See `docs/ttl.md`.
-const DEFAULT_TTL: u32 = 518_400;
+pub const DEFAULT_TTL: u32 = storage::DEFAULT_TTL;
 
 /// Maximum number of watchers that may be registered at once.
 pub const MAX_WATCHERS: u32 = 100;
 
-/// Maximum number of addresses accepted by `batch_remove_watchers` in one call (#421).
+/// Maximum number of addresses accepted by `batch_register_watchers` and
+/// `batch_remove_watchers` in one call (#421).
 pub const MAX_BATCH_SIZE: u32 = 20;
 
 /// Percentage of [`MAX_WATCHERS`] at which a `("watcher", "capacity")` event
 /// starts being emitted on registration.
 pub const CAPACITY_WARN_PERCENT: u32 = 80;
 
+/// Percentage of [`MAX_WATCHERS`] at which a `("watcher", "capacity_critical")`
+/// event is emitted on registration, allowing automated escalation (#591).
+pub const CAPACITY_CRITICAL_PERCENT: u32 = 90;
+
 /// Maximum byte length of a watcher label.
 pub const MAX_LABEL_BYTES: u32 = 64;
 
 /// Maximum page size for paginated watcher reads.
 pub const MAX_PAGE_LIMIT: u32 = 50;
-
-/// Maximum page size accepted by `get_all_watchers_paginated`.
-pub const MAX_PAGE_LIMIT: u32 = 100;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -52,6 +57,9 @@ pub enum ContractError {
     WatcherLimitExceeded = 6,
     /// Returned when a batch operation exceeds [`MAX_BATCH_SIZE`] entries.
     BatchTooLarge = 7,
+    /// Returned by `transfer_admin` when more than one admin exists in the set.
+    /// Use `add_admin` + `remove_admin` to rotate individual members instead.
+    MultipleAdminsExist = 8,
 }
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
@@ -63,6 +71,27 @@ pub enum DataKey {
     Admins,
     /// Stores the `Vec<Address>` of authorized watcher nodes.
     Watchers,
+    /// Stores the [`WatcherInfo`] record for a single watcher (persistent).
+    WatcherInfoRec(Address),
+}
+
+// ── Data types ────────────────────────────────────────────────────────────────
+
+/// Registry-wide statistics returned by [`WatcherRegistry::get_watcher_registry_stats`] (#656).
+///
+/// A single call that provides total, active, expired, and permanent watcher
+/// counts so operators avoid multiple round-trips.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatcherStats {
+    /// Total number of registered watcher addresses.
+    pub total: u32,
+    /// Watchers with no expiry, or whose expiry timestamp has not yet passed.
+    pub active: u32,
+    /// Watchers whose `expires_at` timestamp is strictly in the past.
+    pub expired: u32,
+    /// Watchers with no expiry set at all (a subset of `active`).
+    pub permanent: u32,
 }
 
 // ── Contract ─────────────────────────────────────────────────────────────────
@@ -75,23 +104,34 @@ pub enum DataKey {
 /// add/remove other admins). This eliminates the single-point-of-failure of a
 /// sole admin while keeping the authorization model simple and auditable.
 ///
-/// All admin mutations emit Soroban events so changes are visible on-chain.
+/// # Watcher records
+/// Every registered watcher has a [`WatcherInfo`] record in persistent storage
+/// keyed by its address. The record carries the label, registration timestamp,
+/// registering admin and the optional expiry. The `Watchers` vec in instance
+/// storage remains the enumeration index; authorization checks are O(1) record
+/// lookups.
+///
+/// All admin and watcher mutations emit Soroban events so changes are visible
+/// on-chain.
 #[contract]
 pub struct WatcherRegistry;
 
 #[contractimpl]
 impl WatcherRegistry {
+    // ── Admin / configuration ───────────────────────────────────────────
+
     /// Initialize the registry with a single bootstrap admin. Can only be called once.
     ///
     /// A second call returns [`ContractError::AlreadyInitialized`] rather than
-    /// silently succeeding. This is intentional: a hard error makes a
-    /// re-initialization attempt visible instead of masking it. Deploy scripts
-    /// that run against an existing contract ID should call
-    /// [`WatcherRegistry::is_initialized`] first and skip `initialize` when it
-    /// returns `true`.
+    /// silently succeeding. Deploy scripts that run against an existing contract
+    /// ID should call [`WatcherRegistry::is_initialized`] first and skip
+    /// `initialize` when it returns `true`.
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `admin`.
+    ///
+    /// # Events
+    /// Emits `(Symbol("admin"), Symbol("init"))` with data `admin`.
     pub fn initialize(env: Env, admin: Address) -> Result<(), ContractError> {
         admin.require_auth();
 
@@ -100,24 +140,30 @@ impl WatcherRegistry {
         }
 
         let admins: Vec<Address> = vec![&env, admin.clone()];
-        env.storage().instance().set(&DataKey::Admins, &admins);
-        storage::extend_instance_ttl(&env);
+        storage::save_admins(&env, &admins);
 
-        env.events().publish(
-            (symbol_short!("admin"), symbol_short!("init")),
-            admin,
-        );
+        env.events()
+            .publish((symbol_short!("admin"), symbol_short!("init")), admin);
 
         Ok(())
     }
 
     /// Add a new admin to the admin set (any existing admin may call this).
     ///
-    /// Idempotent — adding an address that is already an admin is a no-op.
+    /// Idempotent — adding an address that is already an admin is a no-op that
+    /// emits no event and changes no state.
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `caller`, who must be an
     /// existing admin.
+    ///
+    /// # Errors
+    /// [`ContractError::NotInitialized`] before `initialize`;
+    /// [`ContractError::Unauthorized`] when `caller` is not an admin;
+    /// [`ContractError::ContractPaused`] while paused.
+    ///
+    /// # Events
+    /// Emits `(Symbol("admin"), Symbol("add"))` with data `(caller, new_admin)`.
     pub fn add_admin(
         env: Env,
         caller: Address,
@@ -128,14 +174,11 @@ impl WatcherRegistry {
         guards::assert_not_paused(&env)?;
 
         let mut admins = storage::load_admins(&env);
-        for i in 0..admins.len() {
-            if admins.get(i).unwrap() == new_admin {
-                return Ok(()); // already an admin, idempotent
-            }
+        if admins.contains(&new_admin) {
+            return Ok(()); // already an admin, idempotent
         }
         admins.push_back(new_admin.clone());
-        env.storage().instance().set(&DataKey::Admins, &admins);
-        storage::extend_instance_ttl(&env);
+        storage::save_admins(&env, &admins);
 
         env.events().publish(
             (symbol_short!("admin"), symbol_short!("add")),
@@ -147,18 +190,23 @@ impl WatcherRegistry {
 
     /// Remove an admin from the admin set (any existing admin may call this).
     ///
-    /// Refuses to remove the last admin to prevent the contract from becoming
-    /// permanently unmanageable.
+    /// Refuses to remove the last admin (`LastAdmin`) so the contract can never
+    /// become permanently unmanageable, and refuses with `NotAdmin` when
+    /// `target_admin` is not in the admin set (#454).
     ///
     /// An admin may remove themselves (`caller == target_admin`) as long as at
-    /// least one other admin remains; if they are the sole admin this returns
-    /// [`ContractError::LastAdmin`]. A successful self-removal additionally
+    /// least one other admin remains. A successful self-removal additionally
     /// emits `(Symbol("admin"), Symbol("self_remove"))` with data `caller` for
     /// auditability, since it is usually a mistake.
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `caller`, who must be an
     /// existing admin.
+    ///
+    /// # Events
+    /// Emits `(Symbol("admin"), Symbol("remove"))` with data
+    /// `(caller, target_admin)`; plus `(Symbol("admin"), Symbol("self_remove"))`
+    /// with data `caller` on a self-removal.
     pub fn remove_admin(
         env: Env,
         caller: Address,
@@ -169,19 +217,24 @@ impl WatcherRegistry {
         guards::assert_not_paused(&env)?;
 
         let admins = storage::load_admins(&env);
+        if !admins.contains(&target_admin) {
+            return Err(ContractError::NotAdmin);
+        }
         if admins.len() <= 1 {
             return Err(ContractError::LastAdmin);
         }
 
         let mut updated: Vec<Address> = vec![&env];
+        let mut found = false;
         for i in 0..admins.len() {
             let a = admins.get(i).unwrap();
             if a != target_admin {
                 updated.push_back(a);
+            } else {
+                found = true;
             }
         }
-        env.storage().instance().set(&DataKey::Admins, &updated);
-        storage::extend_instance_ttl(&env);
+        storage::save_admins(&env, &updated);
 
         env.events().publish(
             (symbol_short!("admin"), symbol_short!("remove")),
@@ -190,7 +243,7 @@ impl WatcherRegistry {
 
         if caller == target_admin {
             env.events().publish(
-                (symbol_short!("admin"), soroban_sdk::Symbol::new(&env, "self_remove")),
+                (symbol_short!("admin"), Symbol::new(&env, "self_remove")),
                 caller,
             );
         }
@@ -200,15 +253,18 @@ impl WatcherRegistry {
 
     /// Transfer the sole admin role to a new address (any existing admin may call this).
     ///
-    /// This replaces the **entire** admin set with a single new admin. Use
-    /// [`add_admin`] + [`remove_admin`] if you want to rotate one member of a
-    /// multi-admin set without losing the others.
-    ///
-    /// Emits an `("admin", "transfer")` event recording both the old and new admin.
+    /// This replaces the **entire** admin set with a single new admin, so it is
+    /// only allowed while exactly one admin exists (`MultipleAdminsExist`
+    /// otherwise). Use [`add_admin`] + [`remove_admin`] to rotate one member of
+    /// a multi-admin set without losing the others.
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `admin`, who must be an
     /// existing admin.
+    ///
+    /// # Events
+    /// Emits `(Symbol("admin"), Symbol("transfer"))` with data
+    /// `(admin, new_admin)`.
     pub fn transfer_admin(
         env: Env,
         admin: Address,
@@ -223,10 +279,8 @@ impl WatcherRegistry {
         }
 
         let new_admins: Vec<Address> = vec![&env, new_admin.clone()];
-        env.storage().instance().set(&DataKey::Admins, &new_admins);
-        storage::extend_instance_ttl(&env);
+        storage::save_admins(&env, &new_admins);
 
-        // Emit an auditable on-chain event recording the full admin transfer.
         env.events().publish(
             (symbol_short!("admin"), symbol_short!("transfer")),
             (admin, new_admin),
@@ -235,30 +289,63 @@ impl WatcherRegistry {
         Ok(())
     }
 
-    /// Register an authorized watcher node (any admin may call this).
+    /// Pause or unpause the registry (circuit breaker). Any admin may call this.
     ///
     /// Idempotent — registering an already-authorized watcher is a no-op.
+    /// `label` is an optional human-readable tag (max [`MAX_LABEL_BYTES`]
+    /// bytes) and `expires_at` an optional Unix-seconds timestamp after which
+    /// the watcher is no longer authorized.
+    ///
+    /// # Errors
+    /// [`ContractError::LabelTooLong`] when `label` exceeds [`MAX_LABEL_BYTES`];
+    /// [`ContractError::WatcherLimitExceeded`] when the registry is full.
     pub fn register_watcher(
         env: Env,
         admin: Address,
         watcher: Address,
     ) -> Result<(), ContractError> {
-        Self::register_watcher_inner(env, admin, watcher, expires_at, None)
+        Self::register_watcher_inner(env, admin, watcher, None, None)
     }
 
-    /// Register a watcher with an optional human-readable `label`.
+    /// Return `true` if the registry is currently paused.
+    #[must_use]
+    pub fn is_paused(env: Env) -> bool {
+        storage::is_paused(&env)
+    }
+
+    // ── Watcher registration ─────────────────────────────────────────────
+
+    /// Register an authorized watcher node (any admin may call this).
     ///
-    /// Same semantics as [`WatcherRegistry::register_watcher`]. `label` must be
-    /// at most [`MAX_LABEL_BYTES`] bytes; longer labels return
-    /// [`ContractError::LabelTooLong`] before any state is touched.
-    pub fn register_watcher_with_label(
+    /// Idempotent — registering an already-authorized watcher is a no-op that
+    /// emits no event. `expires_at` is an optional Unix-seconds timestamp
+    /// (`env.ledger().timestamp()` units) after which the watcher is no longer
+    /// authorized; pass `None` for a permanent authorization. `label` is an
+    /// optional human-readable tag of at most [`MAX_LABEL_BYTES`] bytes.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be an
+    /// existing admin.
+    ///
+    /// # Errors
+    /// [`ContractError::WatcherLimitExceeded`] when the set is full;
+    /// [`ContractError::LabelTooLong`] when the label exceeds
+    /// [`MAX_LABEL_BYTES`]; plus the shared admin/paused errors.
+    ///
+    /// # Events
+    /// Emits `(Symbol("watcher"), Symbol("register"))` with data
+    /// `(watcher: Address)` for each newly registered address, and
+    /// `(Symbol("watcher"), Symbol("capacity"))` with data
+    /// `(count: u32, MAX_WATCHERS: u32)` once the set reaches
+    /// [`CAPACITY_WARN_PERCENT`] of [`MAX_WATCHERS`].
+    pub fn register_watcher(
         env: Env,
         admin: Address,
         watcher: Address,
-        expires_at: Option<u64>,
         label: Option<String>,
+        expires_at: Option<u64>,
     ) -> Result<(), ContractError> {
-        Self::register_watcher_inner(env, admin, watcher, expires_at, label)
+        Self::register_watcher_inner(env, admin, watcher, label, expires_at)
     }
 
     fn register_watcher_inner(
@@ -266,27 +353,44 @@ impl WatcherRegistry {
         admin: Address,
         watcher: Address,
         expires_at: Option<u64>,
-        label: Option<String>,
+        label: Option<soroban_sdk::String>,
     ) -> Result<(), ContractError> {
         admin.require_auth();
         guards::assert_admin(&env, &admin)?;
         guards::assert_not_paused(&env)?;
 
-        let mut watchers = Self::load_watchers(&env);
-        for i in 0..watchers.len() {
-            if watchers.get(i).unwrap() == watcher {
-                return Ok(()); // already registered, idempotent
-            }
+        let mut watchers = storage::load_watchers(&env);
+        if watchers.contains(&watcher) {
+            return Ok(()); // already registered, idempotent
         }
-        let mut watchers = Self::load_watchers(&env);
         if watchers.len() >= MAX_WATCHERS {
             return Err(ContractError::WatcherLimitExceeded);
         }
-        watchers.push_back(watcher.clone());
-        env.storage().instance().set(&DataKey::Watchers, &watchers);
-        storage::extend_instance_ttl(&env);
 
-        Self::increment_watcher_count(&env);
+        let label = match label {
+            None => String::from_str(&env, ""),
+            Some(l) => {
+                if l.len() > u64::from(MAX_LABEL_BYTES) {
+                    return Err(ContractError::LabelTooLong);
+                }
+                l
+            }
+        };
+
+        watchers.push_back(watcher.clone());
+        storage::save_watchers(&env, &watchers);
+        storage::increment_watcher_count(&env);
+        storage::save_info(
+            &env,
+            &WatcherInfo {
+                address: watcher.clone(),
+                label,
+                registered_at: env.ledger().timestamp(),
+                registered_by: admin,
+                expires_at,
+            },
+        );
+
         Self::maybe_emit_capacity(&env);
 
         env.events().publish(
@@ -297,198 +401,21 @@ impl WatcherRegistry {
         Ok(())
     }
 
-    /// Remove (deauthorize) a watcher (any admin may call this).
+    /// Register up to [`MAX_BATCH_SIZE`] watchers in one call (#421).
     ///
-    /// Returns [`ContractError::WatcherNotFound`] if the watcher address is not
-    /// currently registered; no state change or event occurs in that case.
-    ///
-    /// # Auth
-    /// Requires a valid Stellar auth signature from `admin`, who must be an
-    /// existing admin.
-    ///
-    /// # Events
-    /// Emits `(Symbol("watcher"), Symbol("remove"))` with data
-    /// `(watcher: Address)` when the watcher was present and has been removed.
-    /// Dependent systems (e.g. `AlertRegistry` watcher-gating) should listen
-    /// for this event to revoke trust immediately.
-    pub fn remove_watcher(
-        env: Env,
-        admin: Address,
-        watcher: Address,
-    ) -> Result<(), ContractError> {
-        admin.require_auth();
-        guards::assert_admin(&env, &admin)?;
-        guards::assert_not_paused(&env)?;
-
-        let watchers = storage::load_watchers(&env);
-        let mut updated: Vec<Address> = vec![&env];
-        let mut removed = false;
-        for i in 0..watchers.len() {
-            let w = watchers.get(i).unwrap();
-            if w == watcher {
-                removed = true;
-            } else {
-                updated.push_back(w);
-            }
-        }
-        if !removed {
-            return Err(ContractError::WatcherNotFound);
-        }
-        env.storage().instance().set(&DataKey::Watchers, &updated);
-        storage::extend_instance_ttl(&env);
-
-        Self::decrement_watcher_count(&env);
-        env.events().publish(
-            (symbol_short!("watcher"), symbol_short!("remove")),
-            watcher,
-        );
-
-        Ok(())
-    }
-
-    /// Remove several watchers in one call, skipping any that are not registered (#421).
-    ///
-    /// Returns the number of watchers actually removed. Addresses that are not
-    /// in the registry (including duplicates within `watchers`) are skipped
-    /// without error. A batch larger than [`MAX_BATCH_SIZE`] is rejected with
-    /// [`ContractError::BatchTooLarge`] and nothing is changed.
+    /// Already-registered and duplicate addresses are skipped without error.
+    /// Returns the number of newly registered watchers and emits one
+    /// `("watcher", "register")` event per newly added address.
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `admin`, who must be an
     /// existing admin.
-    ///
-    /// # Events
-    /// Emits `("watcher", "remove")` with data `(watcher: Address)` for each
-    /// address that was actually removed.
-    pub fn batch_remove_watchers(
-        env: Env,
-        admin: Address,
-        watchers: Vec<Address>,
-    ) -> Result<u32, ContractError> {
-        admin.require_auth();
-        Self::assert_admin(&env, &admin)?;
-
-        if watchers.len() > MAX_BATCH_SIZE {
-            return Err(ContractError::BatchTooLarge);
-        }
-
-        let mut current = Self::load_watchers(&env);
-        let mut removed: Vec<Address> = vec![&env];
-        for target in watchers.iter() {
-            let mut found_at: Option<u32> = None;
-            for j in 0..current.len() {
-                if current.get(j).unwrap() == target {
-                    found_at = Some(j);
-                    break;
-                }
-            }
-            if let Some(idx) = found_at {
-                current.remove(idx);
-                removed.push_back(target);
-            }
-        }
-
-        let count = removed.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        env.storage().instance().set(&DataKey::Watchers, &current);
-        Self::extend_instance_ttl(&env);
-
-        for _ in 0..count {
-            Self::decrement_watcher_count(&env);
-        }
-
-        for watcher in removed.iter() {
-            env.events().publish(
-                (symbol_short!("watcher"), symbol_short!("remove")),
-                watcher,
-            );
-        }
-
-        Ok(count)
-    }
-
-    /// Atomically replace `old_watcher` with `new_watcher` in a single transaction.
-    ///
-    /// Useful for key rotation — the old address is deauthorized and the new
-    /// address is authorized with no gap between the two operations.
-    ///
-    /// Returns `Err(WatcherNotFound)` if `old_watcher` is not currently registered.
-    /// If `new_watcher` is already registered the call still succeeds (the old
-    /// entry is removed and the new entry remains).
-    ///
-    /// # Auth
-    /// Requires a valid Stellar auth signature from `admin`, who must be an
-    /// existing admin.
-    ///
-    /// # Events
-    /// Emits `("watcher", "remove")` for `old_watcher` and
-    /// `("watcher", "replace")` with data `(old_watcher, new_watcher)`.
-    pub fn replace_watcher(
-        env: Env,
-        admin: Address,
-        old_watcher: Address,
-        new_watcher: Address,
-    ) -> Result<(), ContractError> {
-        admin.require_auth();
-        guards::assert_admin(&env, &admin)?;
-        guards::assert_not_paused(&env)?;
-
-        let watchers = storage::load_watchers(&env);
-        let mut found = false;
-        let mut updated: Vec<Address> = vec![&env];
-        for i in 0..watchers.len() {
-            let w = watchers.get(i).unwrap();
-            if w == old_watcher {
-                found = true;
-            } else {
-                updated.push_back(w);
-            }
-        }
-
-        if !found {
-            return Err(ContractError::WatcherNotFound);
-        }
-
-        // Add new_watcher only if not already present
-        let mut already_present = false;
-        for i in 0..updated.len() {
-            if updated.get(i).unwrap() == new_watcher {
-                already_present = true;
-                break;
-            }
-        }
-        if !already_present {
-            updated.push_back(new_watcher.clone());
-        }
-
-        env.storage().instance().set(&DataKey::Watchers, &updated);
-        storage::extend_instance_ttl(&env);
-
-        env.events().publish(
-            (symbol_short!("watcher"), symbol_short!("remove")),
-            old_watcher.clone(),
-        );
-        env.events().publish(
-            (symbol_short!("watcher"), symbol_short!("replace")),
-            (old_watcher, new_watcher),
-        );
-
-        Ok(())
-    }
-
-    /// Register up to [`MAX_BATCH_SIZE`] watchers in one call.
-    ///
-    /// Already-registered and duplicate addresses are skipped. Returns the
-    /// number of newly registered watchers and emits one `("watcher",
-    /// "register")` event for each.
     ///
     /// # Errors
-    /// [`ContractError::BatchTooLarge`] if `watchers.len() > MAX_BATCH_SIZE`;
-    /// [`ContractError::WatcherLimitExceeded`] if the total would exceed
-    /// [`MAX_WATCHERS`].
+    /// [`ContractError::BatchTooLarge`] when `watchers.len() > MAX_BATCH_SIZE`;
+    /// [`ContractError::WatcherLimitExceeded`] when the total would exceed
+    /// [`MAX_WATCHERS`]. The limit check runs before any write, so a rejected
+    /// batch leaves the registry untouched.
     pub fn batch_register_watchers(
         env: Env,
         admin: Address,
@@ -515,27 +442,49 @@ impl WatcherRegistry {
             return Err(ContractError::WatcherLimitExceeded);
         }
 
-        env.storage().instance().set(&DataKey::Watchers, &stored);
-        storage::extend_instance_ttl(&env);
+        storage::save_watchers(&env, &stored);
         for i in 0..added.len() {
             let w = added.get(i).unwrap();
             storage::increment_watcher_count(&env);
-            env.events()
-                .publish((symbol_short!("watcher"), symbol_short!("register")), w);
+            storage::save_info(
+                &env,
+                &WatcherInfo {
+                    address: w.clone(),
+                    label: String::from_str(&env, ""),
+                    registered_at: env.ledger().timestamp(),
+                    registered_by: admin.clone(),
+                    expires_at: None,
+                },
+            );
+            env.events().publish(
+                (symbol_short!("watcher"), symbol_short!("register")),
+                w,
+            );
         }
-        if added.len() > 0 {
+        if !added.is_empty() {
             Self::maybe_emit_capacity(&env);
         }
 
         Ok(added.len())
     }
 
-    /// Set or clear the expiry of an already-registered watcher.
+    /// Set or clear the expiry of an already-registered watcher (#622).
     ///
-    /// Passing `None` makes the authorization permanent again.
+    /// Passing `Some(expiry)` sets a new Unix-seconds expiry (overwriting any
+    /// previous one). Passing `None` makes the authorization permanent again by
+    /// clearing the `expires_at` field of the watcher record; the registration
+    /// timestamp and label are left untouched.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be an
+    /// existing admin.
     ///
     /// # Errors
-    /// [`ContractError::WatcherNotFound`] if `watcher` is not registered.
+    /// [`ContractError::WatcherNotFound`] when `watcher` is not registered.
+    ///
+    /// # Events
+    /// Emits `(Symbol("watcher"), Symbol("renew"))` with data
+    /// `(watcher: Address, new_expiry: Option<u64>)`.
     pub fn renew_watcher(
         env: Env,
         admin: Address,
@@ -546,11 +495,10 @@ impl WatcherRegistry {
         guards::assert_admin(&env, &admin)?;
         guards::assert_not_paused(&env)?;
 
-        if !storage::load_watchers(&env).contains(&watcher) {
+        if storage::load_info(&env, &watcher).is_none() {
             return Err(ContractError::WatcherNotFound);
         }
         storage::set_expiry(&env, &watcher, new_expiry);
-        storage::extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("watcher"), symbol_short!("renew")),
@@ -559,78 +507,209 @@ impl WatcherRegistry {
         Ok(())
     }
 
-    /// Pause or unpause the registry (circuit breaker). Any admin may call this.
+    /// Remove (deauthorize) a watcher (any admin may call this).
     ///
-    /// While paused, all mutating entrypoints except this one return
-    /// [`ContractError::ContractPaused`]; reads and `is_authorized` keep working.
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be an
+    /// existing admin.
     ///
-    /// Idempotent: setting the flag to its current value is a no-op and emits
-    /// no event, so `admin.pause` / `admin.unpause` always mark a real transition (#446).
-    pub fn set_paused(env: Env, admin: Address, paused: bool) -> Result<(), ContractError> {
+    /// # Errors
+    /// [`ContractError::WatcherNotFound`] when the watcher address is not
+    /// currently registered; no state change or event occurs in that case.
+    ///
+    /// # Events
+    /// Emits `(Symbol("watcher"), Symbol("remove"))` with data
+    /// `(watcher: Address)`. Dependent systems (e.g. `AlertRegistry`
+    /// watcher-gating) should listen for this event to revoke trust
+    /// immediately.
+    pub fn remove_watcher(
+        env: Env,
+        admin: Address,
+        watcher: Address,
+    ) -> Result<(), ContractError> {
         admin.require_auth();
         guards::assert_admin(&env, &admin)?;
-        env.storage().instance().set(&DataKey::Paused, &paused);
-        storage::extend_instance_ttl(&env);
+        guards::assert_not_paused(&env)?;
 
-        let topic = if paused {
-            symbol_short!("pause")
-        } else {
-            symbol_short!("unpause")
-        };
-        env.events().publish((symbol_short!("admin"), topic), admin);
+        let watchers = storage::load_watchers(&env);
+        let mut updated: Vec<Address> = vec![&env];
+        let mut removed = false;
+        for i in 0..watchers.len() {
+            let w = watchers.get(i).unwrap();
+            if w == watcher {
+                removed = true;
+            } else {
+                updated.push_back(w);
+            }
+        }
+        if !removed {
+            return Err(ContractError::WatcherNotFound);
+        }
+        storage::save_watchers(&env, &updated);
+        storage::decrement_watcher_count(&env);
+        storage::remove_info(&env, &watcher);
+
+        env.events().publish(
+            (symbol_short!("watcher"), symbol_short!("remove")),
+            watcher,
+        );
+
         Ok(())
     }
 
-    /// Return `true` if the registry is currently paused.
-    #[must_use]
-    pub fn is_paused(env: Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false)
-    }
+    /// Remove several watchers in one call, skipping any that are not registered (#421).
+    ///
+    /// Returns the number of watchers actually removed. Addresses that are not
+    /// in the registry (including duplicates within `watchers`) are skipped
+    /// without error. A batch larger than [`MAX_BATCH_SIZE`] is rejected with
+    /// [`ContractError::BatchTooLarge`] and nothing is changed; an empty result
+    /// also performs no write.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be an
+    /// existing admin.
+    ///
+    /// # Events
+    /// Emits `(Symbol("watcher"), Symbol("remove"))` with data
+    /// `(watcher: Address)` for each address that was actually removed.
+    pub fn batch_remove_watchers(
+        env: Env,
+        admin: Address,
+        watchers: Vec<Address>,
+    ) -> Result<u32, ContractError> {
+        admin.require_auth();
+        guards::assert_admin(&env, &admin)?;
+        guards::assert_not_paused(&env)?;
 
-    /// Check if an address is an authorized watcher.
-    ///
-    /// Renamed from `is_authorized` for clarity in cross-contract call contexts —
-    /// the name now makes explicit *what* the address is being authorized as.
-    #[must_use]
-    pub fn is_watcher_authorized(env: Env, watcher: Address) -> bool {
-        let now = env.ledger().timestamp();
-        Self::is_watcher_authorized_at(env, watcher, now)
-    }
+        if watchers.len() > MAX_BATCH_SIZE {
+            return Err(ContractError::BatchTooLarge);
+        }
 
-    /// Check whether `watcher` was (or is) authorized at the ledger timestamp `at`.
-    ///
-    /// Intended for time-locked checks such as dispute resolution, where the
-    /// question is "was this watcher authorized at time T?" rather than "is it
-    /// authorized now?". Returns `true` when the watcher is registered and either
-    /// has no expiry or `at <= expiry`; `false` when the watcher is not registered.
-    ///
-    /// This is a read-only query: no auth is required and it works while paused.
-    #[must_use]
-    pub fn is_watcher_authorized_at(env: Env, watcher: Address, at: u64) -> bool {
-        Self::extend_instance_ttl(&env);
-        let watchers = Self::load_watchers(&env);
+        let mut current = storage::load_watchers(&env);
+        let mut removed: Vec<Address> = vec![&env];
         for i in 0..watchers.len() {
-            if watchers.get(i).unwrap() == watcher {
-                return true;
+            let target = watchers.get(i).unwrap();
+            let mut found_at: Option<u32> = None;
+            for j in 0..current.len() {
+                if current.get(j).unwrap() == target {
+                    found_at = Some(j);
+                    break;
+                }
+            }
+            if let Some(idx) = found_at {
+                current.remove(idx);
+                removed.push_back(target);
             }
         }
-        false
+
+        let count = removed.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        storage::save_watchers(&env, &current);
+        for i in 0..count {
+            let _ = i;
+            storage::decrement_watcher_count(&env);
+        }
+        for i in 0..count {
+            let w = removed.get(i).unwrap();
+            storage::remove_info(&env, &w);
+            env.events().publish(
+                (symbol_short!("watcher"), symbol_short!("remove")),
+                w,
+            );
+        }
+
+        Ok(count)
     }
 
-    /// Alias for [`is_watcher_authorized`] kept for backwards compatibility.
-    #[must_use]
-    pub fn is_authorized(env: Env, watcher: Address) -> bool {
-        Self::is_watcher_authorized(env, watcher)
+    /// Atomically replace `old_watcher` with `new_watcher` in a single transaction.
+    ///
+    /// Useful for key rotation — the old address is deauthorized and the new
+    /// address is authorized with no gap between the two operations. If
+    /// `new_watcher` is already registered the call still succeeds (the old
+    /// entry is removed and the new entry remains) and the watcher count is
+    /// unchanged (#379).
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be an
+    /// existing admin.
+    ///
+    /// # Errors
+    /// [`ContractError::WatcherNotFound`] when `old_watcher` is not registered.
+    ///
+    /// # Events
+    /// Emits `(Symbol("watcher"), Symbol("remove"))` with data `old_watcher`
+    /// and `(Symbol("watcher"), Symbol("replace"))` with data
+    /// `(old_watcher, new_watcher)`.
+    pub fn replace_watcher(
+        env: Env,
+        admin: Address,
+        old_watcher: Address,
+        new_watcher: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        guards::assert_admin(&env, &admin)?;
+        guards::assert_not_paused(&env)?;
+
+        let watchers = storage::load_watchers(&env);
+        let mut found = false;
+        let mut updated: Vec<Address> = vec![&env];
+        for i in 0..watchers.len() {
+            let w = watchers.get(i).unwrap();
+            if w == old_watcher {
+                found = true;
+            } else {
+                updated.push_back(w);
+            }
+        }
+        if !found {
+            return Err(ContractError::WatcherNotFound);
+        }
+
+        let new_already_present = updated.contains(&new_watcher);
+        storage::save_watchers(&env, &updated);
+        storage::decrement_watcher_count(&env);
+        storage::remove_info(&env, &old_watcher);
+
+        env.events().publish(
+            (symbol_short!("watcher"), symbol_short!("remove")),
+            old_watcher.clone(),
+        );
+
+        if !new_already_present {
+            let mut watchers = updated;
+            watchers.push_back(new_watcher.clone());
+            storage::save_watchers(&env, &watchers);
+            storage::increment_watcher_count(&env);
+            storage::save_info(
+                &env,
+                &WatcherInfo {
+                    address: new_watcher.clone(),
+                    label: String::from_str(&env, ""),
+                    registered_at: env.ledger().timestamp(),
+                    registered_by: admin,
+                    expires_at: None,
+                },
+            );
+        }
+
+        env.events().publish(
+            (symbol_short!("watcher"), symbol_short!("replace")),
+            (old_watcher, new_watcher),
+        );
+
+        Ok(())
     }
 
     /// Remove all registered watchers in a single admin call.
     ///
-    /// This is a bulk deauthorization operation.  Each removed watcher emits
-    /// a `("watcher", "remove")` event so dependent systems can revoke trust
-    /// for every affected address.
+    /// This is a bulk deauthorization operation. Each removed watcher emits a
+    /// `("watcher", "remove")` event so dependent systems can revoke trust for
+    /// every affected address, and each watcher record is deleted, so
+    /// `get_watcher_info` / `get_watcher_registered_at` return `None`
+    /// afterwards.
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `admin`, who must be an
@@ -643,6 +722,7 @@ impl WatcherRegistry {
         let watchers = storage::load_watchers(&env);
         for i in 0..watchers.len() {
             let w = watchers.get(i).unwrap();
+            storage::remove_info(&env, &w);
             env.events().publish(
                 (symbol_short!("watcher"), symbol_short!("remove")),
                 w,
@@ -650,16 +730,46 @@ impl WatcherRegistry {
         }
 
         let empty: Vec<Address> = vec![&env];
-        env.storage().instance().set(&DataKey::Watchers, &empty);
-        Self::extend_instance_ttl(&env);
-
-        // Reset the count to zero
-        env.storage().instance().set(&DataKey::WatcherCount, &0u32);
-        env.storage()
-            .instance()
-            .set(&symbol_short!("W_CNT"), &0u32);
+        storage::save_watchers(&env, &empty);
+        storage::set_watcher_count(&env, 0);
 
         Ok(())
+    }
+
+    // ── Read-only queries ────────────────────────────────────────────────
+
+    /// Check if an address is an authorized watcher at the current ledger time.
+    ///
+    /// Renamed from `is_authorized` for clarity in cross-contract call contexts —
+    /// the name makes explicit *what* the address is being authorized as. A
+    /// watcher whose expiry has passed is rejected exactly like an unregistered
+    /// address. Read-only, no auth, works while paused: `AlertRegistry` calls
+    /// this to gate its reads.
+    #[must_use]
+    pub fn is_watcher_authorized(env: Env, watcher: Address) -> bool {
+        let now = env.ledger().timestamp();
+        storage::is_watcher_authorized_at(&env, &watcher, now)
+    }
+
+    /// Check whether `watcher` was (or is) authorized at the timestamp `at` (#424).
+    ///
+    /// Intended for time-locked checks such as dispute resolution, where the
+    /// question is "was this watcher authorized at time T?" rather than "is it
+    /// authorized now?". The boundary is inclusive: a watcher with expiry `T`
+    /// is authorized at `T` and rejected from `T + 1` onwards. Returns `false`
+    /// when the watcher is not registered.
+    ///
+    /// Read-only: no auth is required and it works while paused.
+    #[must_use]
+    pub fn is_watcher_authorized_at(env: Env, watcher: Address, at: u64) -> bool {
+        storage::is_watcher_authorized_at(&env, &watcher, at)
+    }
+
+    /// Alias for [`WatcherRegistry::is_watcher_authorized`] kept for backwards
+    /// compatibility. The `AlertRegistry` gate may call either name.
+    #[must_use]
+    pub fn is_authorized(env: Env, watcher: Address) -> bool {
+        Self::is_watcher_authorized(env, watcher)
     }
 
     /// Deprecated alias for [`WatcherRegistry::get_all_watchers`].
@@ -671,27 +781,96 @@ impl WatcherRegistry {
         storage::load_watchers(&env)
     }
 
+    /// Return every registered watcher address, in registration order.
+    ///
+    /// Read-only, no auth. May be empty.
+    #[must_use]
+    pub fn get_all_watchers(env: Env) -> Vec<Address> {
+        storage::load_watchers(&env)
+    }
+
+    /// Return one page of registered watcher addresses (#421).
+    ///
+    /// `limit` is clamped to [`MAX_PAGE_LIMIT`] and `offset` indexes into the
+    /// registration order; an `offset` past the end returns an empty vec.
+    /// Read-only, no auth.
+    #[must_use]
+    pub fn get_all_watchers_paginated(env: Env, offset: u32, limit: u32) -> Vec<Address> {
+        let watchers = storage::load_watchers(&env);
+        let limit = limit.min(MAX_PAGE_LIMIT);
+        let mut page: Vec<Address> = vec![&env];
+        let mut i = offset;
+        while i < watchers.len() && page.len() < limit {
+            page.push_back(watchers.get(i).unwrap());
+            i += 1;
+        }
+        page
+    }
+
+        let empty: Vec<Address> = vec![&env];
+        env.storage().instance().set(&DataKey::Watchers, &empty);
+        Self::extend_instance_ttl(&env);
+
+        // Reset the count to zero using the canonical key
+        env.storage().instance().set(&DataKey::WatcherCount, &0u32);
+
+        Ok(())
+    }
+
+    /// Get the full [`WatcherInfo`] record for a registered watcher.
+    ///
+    /// Returns `None` when the watcher is not registered (including after
+    /// removal or expiry-based cleanup of the record). Read-only, no auth.
+    #[must_use]
+    pub fn get_watcher_info(env: Env, watcher: Address) -> Option<WatcherInfo> {
+        storage::extend_info_ttl(&env, &watcher);
+        storage::load_info(&env, &watcher)
+    }
+
+    /// Return every registered watcher address. Read-only, no auth.
+    #[must_use]
+    pub fn get_all_watchers(env: Env) -> Vec<Address> {
+        storage::load_watchers(&env)
+    }
+
+    /// Return up to `limit` watcher addresses starting at `offset`.
+    ///
+    /// `limit` is capped at [`MAX_PAGE_LIMIT`]; an `offset` past the end of
+    /// the list yields an empty vec. Read-only, no auth.
+    #[must_use]
+    pub fn get_all_watchers_paginated(env: Env, offset: u32, limit: u32) -> Vec<Address> {
+        let watchers = storage::load_watchers(&env);
+        let total = watchers.len();
+        let limit = if limit > MAX_PAGE_LIMIT {
+            MAX_PAGE_LIMIT
+        } else {
+            limit
+        };
+        let mut page: Vec<Address> = vec![&env];
+        let mut i = offset;
+        while i < total && page.len() < limit {
+            page.push_back(watchers.get(i).unwrap());
+            i += 1;
+        }
+        page
+    }
+
+    /// Return the [`WatcherInfo`] record for `watcher`, or `None` when the
+    /// watcher is not registered. Read-only, no auth.
+    #[must_use]
+    pub fn get_watcher_info(env: Env, watcher: Address) -> Option<WatcherInfo> {
+        storage::extend_instance_ttl(&env);
+        storage::load_info(&env, &watcher)
+    }
+
     /// Return the ledger timestamp at which `watcher` was registered, or `None`
-    /// if it is not registered. Read-only, no auth (#426).
+    /// if it is not registered (#426). Read-only, no auth. The value survives
+    /// `renew_watcher` calls, which only change the expiry.
     #[must_use]
     pub fn get_watcher_registered_at(env: Env, watcher: Address) -> Option<u64> {
         Self::get_watcher_info(env, watcher).map(|info| info.registered_at)
     }
 
-    /// Get all current admin addresses.
-    ///
-    /// Returns `Err(NotInitialized)` if the contract has not been initialized.
-    pub fn get_admins(env: Env) -> Result<Vec<Address>, ContractError> {
-        if !env.storage().instance().has(&DataKey::Admins) {
-            return Err(ContractError::NotInitialized);
-        }
-        Ok(storage::load_admins(&env))
-    }
-
-    /// Get the primary admin address (first in the admin set).
-    ///
-    /// Kept for backwards compatibility. Prefer [`get_admins`] when you need
-    /// the full admin set.
     /// Return `true` if [`WatcherRegistry::initialize`] has already been called.
     ///
     /// Read-only entrypoint, requires no authorization.
@@ -706,24 +885,33 @@ impl WatcherRegistry {
     /// Read-only entrypoint, requires no authorization.
     #[must_use]
     pub fn is_admin(env: Env, address: Address) -> bool {
-        if !env.storage().instance().has(&DataKey::Admins) {
-            return false;
-        }
-        let admins = storage::load_admins(&env);
-        for i in 0..admins.len() {
-            if admins.get(i).unwrap() == address {
-                return true;
-            }
-        }
-        false
+        storage::is_admin(&env, &address)
     }
 
+    /// Get all current admin addresses.
+    ///
+    /// # Errors
+    /// [`ContractError::NotInitialized`] before `initialize`.
+    pub fn get_admins(env: Env) -> Result<Vec<Address>, ContractError> {
+        if !env.storage().instance().has(&DataKey::Admins) {
+            return Err(ContractError::NotInitialized);
+        }
+        Ok(storage::load_admins(&env))
+    }
+
+    /// Get the primary admin address (first in the admin set).
+    ///
+    /// Kept for backwards compatibility. Prefer [`get_admins`] when you need
+    /// the full admin set.
+    ///
+    /// # Errors
+    /// [`ContractError::NotInitialized`] before `initialize`.
     pub fn get_admin(env: Env) -> Result<Address, ContractError> {
         if !env.storage().instance().has(&DataKey::Admins) {
             return Err(ContractError::NotInitialized);
         }
-        let admins = Self::load_admins(&env);
-        // load_admins guarantees at least one entry after initialization
+        let admins = storage::load_admins(&env);
+        // save_admins guarantees at least one entry after initialization
         Ok(admins.get(0).unwrap())
     }
 
@@ -734,9 +922,54 @@ impl WatcherRegistry {
         storage::load_watcher_count(&env)
     }
 
+    /// Count registered watchers whose label starts with `prefix` (#594).
+    ///
+    /// Organisations use label prefixes (e.g. `prod-`, `staging-`) to group
+    /// watcher nodes. This query returns the number of registered watchers that
+    /// have a label beginning with `prefix`, enabling label-based capacity
+    /// planning without loading and deserialising every [`WatcherInfo`] on the
+    /// client.
+    ///
+    /// Watchers with no label (registered without `register_watcher_with_label`)
+    /// are never counted. An empty `prefix` matches every labelled watcher.
+    ///
+    /// Read-only, no auth required.
+    #[must_use]
+    pub fn get_watcher_count_by_label_prefix(env: Env, prefix: String) -> u32 {
+        let watchers = Self::load_watchers(&env);
+        let prefix_bytes: Bytes = prefix.into();
+        let prefix_len = prefix_bytes.len();
+        let mut count: u32 = 0;
+        for i in 0..watchers.len() {
+            let watcher = watchers.get(i).unwrap();
+            let key = DataKey::WatcherInfoRec(watcher);
+            if let Some(info) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, WatcherInfo>(&key)
+            {
+                let label_bytes: Bytes = info.label.into();
+                if label_bytes.len() >= prefix_len {
+                    let mut matches = true;
+                    for j in 0..prefix_len {
+                        if label_bytes.get(j).unwrap() != prefix_bytes.get(j).unwrap() {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    if matches {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
     // ── Internal helpers ─────────────────────────────────────────────────────
 
-    /// Extend the instance storage TTL so a dormant registry is not archived.
+    /// Emit a `("watcher", "capacity")` event when the watcher count reaches
+    /// the warning threshold ([`CAPACITY_WARN_PERCENT`] of [`MAX_WATCHERS`]).
     ///
     /// Called from every mutating entrypoint and from the hot read path
     /// (`is_watcher_authorized` / `is_authorized`) to keep the instance alive
@@ -746,28 +979,10 @@ impl WatcherRegistry {
     }
 
     fn increment_watcher_count(env: &Env) {
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&symbol_short!("W_CNT"))
-            .unwrap_or(0u32);
-        env.storage()
-            .instance()
-            .set(&symbol_short!("W_CNT"), &(count + 1));
         storage::increment_watcher_count(env);
     }
 
     fn decrement_watcher_count(env: &Env) {
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&symbol_short!("W_CNT"))
-            .unwrap_or(0u32);
-        if count > 0 {
-            env.storage()
-                .instance()
-                .set(&symbol_short!("W_CNT"), &(count - 1));
-        }
         storage::decrement_watcher_count(env);
     }
 
@@ -778,57 +993,131 @@ impl WatcherRegistry {
             .unwrap_or_else(|| Map::new(env))
     }
 
-    /// Set (`Some`) or clear (`None`) a watcher's expiry timestamp.
-    /// `expires_at` is a timestamp in Unix seconds (`ledger().timestamp()` units).
-    fn set_expiry(env: &Env, watcher: &Address, expires_at: Option<u64>) {
-        let mut m = Self::load_expiries(env);
-        match expires_at {
-            Some(exp) => m.set(watcher.clone(), exp),
-            None => {
-                m.remove(watcher.clone());
-            }
+    /// Emit the capacity warning once the watcher set reaches
+    /// [`CAPACITY_WARN_PERCENT`] of [`MAX_WATCHERS`].
+    fn maybe_emit_capacity(env: &Env) {
+        let count = storage::load_watcher_count(env);
+        if count.saturating_mul(100) >= CAPACITY_WARN_PERCENT * MAX_WATCHERS {
+            env.events().publish(
+                (symbol_short!("watcher"), symbol_short!("capacity")),
+                (count, MAX_WATCHERS),
+            );
         }
-        env.storage().instance().set(&DataKey::Expiries, &m);
     }
 
-    /// Load the current watcher list from instance storage, or return an empty vec.
-    fn load_watchers(env: &Env) -> Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Watchers)
-            .unwrap_or_else(|| vec![env])
-    }
+    /// Emit capacity warning events when the watcher count crosses the 80% or
+    /// 90% thresholds (#591).
+    ///
+    /// Called after every registration that increases the count. Emits:
+    /// - `("watcher", "capacity")` with data `(count, MAX_WATCHERS)` at ≥ 80 %.
+    /// - `("watcher", "capacity_critical")` with data `(count, MAX_WATCHERS)`
+    ///   at ≥ 90 %, allowing automated escalation distinct from the warning.
+    fn maybe_emit_capacity(env: &Env) {
+        let count = storage::load_watcher_count(env);
+        let warn_threshold = MAX_WATCHERS * CAPACITY_WARN_PERCENT / 100;
+        let critical_threshold = MAX_WATCHERS * CAPACITY_CRITICAL_PERCENT / 100;
 
-    /// Load the current admin set from instance storage, or return an empty vec.
-    fn load_admins(env: &Env) -> Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Admins)
-            .unwrap_or_else(|| vec![env])
+        if count >= warn_threshold {
+            env.events().publish(
+                (symbol_short!("watcher"), symbol_short!("capacity")),
+                (count, MAX_WATCHERS),
+            );
+        }
+        if count >= critical_threshold {
+            env.events().publish(
+                (symbol_short!("watcher"), soroban_sdk::Symbol::new(env, "capacity_critical")),
+                (count, MAX_WATCHERS),
+            );
+        }
     }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod authorization_tests;
+#[cfg(test)]
+mod batch_remove_tests;
+#[cfg(test)]
+mod watcher_stress_tests;
+#[cfg(test)]
 mod watcher_tests;
 
 #[cfg(test)]
-mod batch_remove_tests;
+mod self_remove_tests;
+
+#[cfg(test)]
+mod capacity_warn_tests;
+
+#[cfg(test)]
+mod expiry_authorized_at_tests;
+
+#[cfg(test)]
+mod multi_admin_tests;
+
+#[cfg(test)]
+mod clear_all_events_tests;
+
+#[cfg(test)]
+mod batch_register_tests;
+
+#[cfg(test)]
+mod watcher_stress_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use soroban_sdk::{testutils::Address as _, testutils::Events as _, Env, FromVal, IntoVal, Val};
+    use soroban_sdk::{
+        symbol_short,
+        testutils::{Address as _, Events as _, Ledger as _},
+        vec, Address, Env, FromVal, IntoVal, String, Symbol, Val,
+    };
+
+    use crate::{ContractError, WatcherRegistry, WatcherRegistryClient, MAX_PAGE_LIMIT};
 
     fn setup() -> (Env, Address, WatcherRegistryClient<'static>) {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(WatcherRegistry, ());
+        let contract_id = env.register(crate::WatcherRegistry, ());
         let client = WatcherRegistryClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
         client.initialize(&admin);
         (env, admin, client)
+    }
+
+    fn register(env: &Env, client: &WatcherRegistryClient, admin: &Address) -> Address {
+        let watcher = Address::generate(env);
+        client.register_watcher(admin, &watcher, &None, &None);
+        watcher
+    }
+
+    /// Count `("watcher", "remove")` events emitted so far.
+    fn remove_event_count(env: &Env) -> u32 {
+        let topic_watcher: Val = symbol_short!("watcher").into_val(env);
+        let topic_remove: Val = symbol_short!("remove").into_val(env);
+        env.events()
+            .all()
+            .iter()
+            .filter(|(_, topics, _)| {
+                topics.len() == 2
+                    && topics.get(0).unwrap().shallow_eq(&topic_watcher)
+                    && topics.get(1).unwrap().shallow_eq(&topic_remove)
+            })
+            .count() as u32
+    }
+
+    /// Data of the most recent event when it is a `("watcher", "capacity")`
+    /// event, else `None`. Only meaningful immediately after the contract call
+    /// whose capacity behaviour is under test.
+    fn capacity_event_data(env: &Env) -> Option<(u32, u32)> {
+        let expected: Vec<Val> =
+            (symbol_short!("watcher"), symbol_short!("capacity")).into_val(env);
+        let all = env.events().all();
+        let last = all.last()?;
+        if last.1 == expected {
+            Some(<(u32, u32)>::from_val(env, &last.2))
+        } else {
+            None
+        }
     }
 
     // 1. Happy path — register and check authorization
@@ -839,7 +1128,7 @@ mod tests {
 
         assert!(!client.is_watcher_authorized(&watcher));
         assert_eq!(
-            client.try_register_watcher(&admin, &watcher).unwrap(),
+            client.try_register_watcher(&admin, &watcher, &None, &None).unwrap(),
             Ok(())
         );
         assert!(client.is_watcher_authorized(&watcher));
@@ -849,7 +1138,7 @@ mod tests {
     #[should_panic]
     fn test_initialize_requires_admin_auth() {
         let env = Env::default();
-        let contract_id = env.register(WatcherRegistry, ());
+        let contract_id = env.register(crate::WatcherRegistry, ());
         let client = WatcherRegistryClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
         client.initialize(&admin);
@@ -861,8 +1150,11 @@ mod tests {
         let (env, admin, client) = setup();
         let watcher = Address::generate(&env);
 
-        client.register_watcher(&admin, &watcher);
-        assert_eq!(client.try_remove_watcher(&admin, &watcher).unwrap(), Ok(()));
+        client.register_watcher(&admin, &watcher, &None, &None);
+        assert_eq!(
+            client.try_remove_watcher(&admin, &watcher).unwrap(),
+            Ok(())
+        );
         assert!(!client.is_watcher_authorized(&watcher));
     }
 
@@ -879,13 +1171,29 @@ mod tests {
         );
         // new admin can register watchers
         assert_eq!(
-            client.try_register_watcher(&new_admin, &watcher).unwrap(),
+            client
+                .try_register_watcher(&new_admin, &watcher, &None, &None)
+                .unwrap(),
             Ok(())
         );
         assert!(client.is_watcher_authorized(&watcher));
     }
 
-    // 3b. transfer_admin emits an event
+    // 3b. transfer_admin with several admins is refused
+    #[test]
+    fn test_transfer_admin_requires_single_admin() {
+        let (env, admin, client) = setup();
+        let second_admin = Address::generate(&env);
+        let new_admin = Address::generate(&env);
+
+        client.add_admin(&admin, &second_admin);
+        assert_eq!(
+            client.try_transfer_admin(&admin, &new_admin).unwrap_err().unwrap(),
+            ContractError::MultipleAdminsExist
+        );
+    }
+
+    // 3c. transfer_admin emits an event
     #[test]
     fn test_transfer_admin_emits_event() {
         let (env, admin, client) = setup();
@@ -893,15 +1201,11 @@ mod tests {
 
         client.transfer_admin(&admin, &new_admin);
 
-        let events = env.events().all();
-        // Find the transfer event
-        let found = events.iter().any(|e| {
-            // topics are (symbol "admin", symbol "transfer")
-            // we just verify at least one event was emitted after transfer
-            let _ = e;
-            true
-        });
-        assert!(found);
+        let (_, topics, _) = env.events().all().last().unwrap();
+        assert_eq!(
+            topics,
+            (symbol_short!("admin"), symbol_short!("transfer")).into_val(&env)
+        );
     }
 
     // 4. Unauthorized register rejected
@@ -913,7 +1217,7 @@ mod tests {
 
         assert_eq!(
             client
-                .try_register_watcher(&attacker, &watcher)
+                .try_register_watcher(&attacker, &watcher, &None, &None)
                 .unwrap_err()
                 .unwrap(),
             ContractError::Unauthorized
@@ -925,14 +1229,10 @@ mod tests {
     fn test_remove_unauthorized() {
         let (env, admin, client) = setup();
         let attacker = Address::generate(&env);
-        let watcher = Address::generate(&env);
+        let watcher = register(&env, &client, &admin);
 
-        client.register_watcher(&admin, &watcher);
         assert_eq!(
-            client
-                .try_remove_watcher(&attacker, &watcher)
-                .unwrap_err()
-                .unwrap(),
+            client.try_remove_watcher(&attacker, &watcher).unwrap_err().unwrap(),
             ContractError::Unauthorized
         );
     }
@@ -951,7 +1251,7 @@ mod tests {
     fn test_is_initialized() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(WatcherRegistry, ());
+        let contract_id = env.register(crate::WatcherRegistry, ());
         let client = WatcherRegistryClient::new(&env, &contract_id);
         assert!(!client.is_initialized());
 
@@ -965,7 +1265,7 @@ mod tests {
             ContractError::AlreadyInitialized
         );
         assert!(client.is_initialized());
-        assert_eq!(client.get_admins(), vec![&env, admin]);
+        assert_eq!(client.get_admins().unwrap(), vec![&env, admin]);
     }
 
     // 7. Edge case — get_watchers returns empty before any registration
@@ -973,6 +1273,8 @@ mod tests {
     fn test_get_watchers_empty() {
         let (_env, _admin, client) = setup();
         assert_eq!(client.get_watchers().len(), 0);
+        assert_eq!(client.get_all_watchers().len(), 0);
+        assert_eq!(client.get_watcher_count(), 0);
     }
 
     // 7b. Deprecated alias — get_watchers returns the same list as get_all_watchers
@@ -981,10 +1283,14 @@ mod tests {
         let (env, admin, client) = setup();
         let w1 = Address::generate(&env);
         let w2 = Address::generate(&env);
-        client.register_watcher(&admin, &w1, &None);
-        client.register_watcher(&admin, &w2, &None);
+        client.register_watcher(&admin, &w1, &None, &None);
+        client.register_watcher(&admin, &w2, &None, &None);
 
         assert_eq!(client.get_watchers(), client.get_all_watchers());
+        assert_eq!(client.get_all_watchers_paginated(&0, &MAX_PAGE_LIMIT).len(), 2);
+        assert_eq!(client.get_all_watchers_paginated(&1, &MAX_PAGE_LIMIT).len(), 1);
+        assert_eq!(client.get_all_watchers_paginated(&5, &MAX_PAGE_LIMIT).len(), 0);
+        assert_eq!(client.get_all_watchers_paginated(&0, &u32::MAX).len(), 2);
     }
 
     // 8. Edge case — register same watcher twice is idempotent
@@ -994,14 +1300,15 @@ mod tests {
         let watcher = Address::generate(&env);
 
         assert_eq!(
-            client.try_register_watcher(&admin, &watcher).unwrap(),
+            client.try_register_watcher(&admin, &watcher, &None, &None).unwrap(),
             Ok(())
         );
         assert_eq!(
-            client.try_register_watcher(&admin, &watcher).unwrap(),
+            client.try_register_watcher(&admin, &watcher, &None, &None).unwrap(),
             Ok(())
         );
         assert_eq!(client.get_watchers().len(), 1);
+        assert_eq!(client.get_watcher_count(), 1);
     }
 
     // 8b. Edge case — repeated calls with the same watcher stay idempotent
@@ -1012,7 +1319,7 @@ mod tests {
 
         for _ in 0..5 {
             assert_eq!(
-                client.try_register_watcher(&admin, &watcher).unwrap(),
+                client.try_register_watcher(&admin, &watcher, &None, &None).unwrap(),
                 Ok(())
             );
         }
@@ -1027,9 +1334,9 @@ mod tests {
         let w2 = Address::generate(&env);
         let w3 = Address::generate(&env);
 
-        client.register_watcher(&admin, &w1);
-        client.register_watcher(&admin, &w2);
-        client.register_watcher(&admin, &w3);
+        client.register_watcher(&admin, &w1, &None, &None);
+        client.register_watcher(&admin, &w2, &None, &None);
+        client.register_watcher(&admin, &w3, &None, &None);
 
         assert_eq!(client.get_watchers().len(), 3);
         assert!(client.is_watcher_authorized(&w1));
@@ -1045,33 +1352,38 @@ mod tests {
         let w2 = Address::generate(&env);
         let w3 = Address::generate(&env);
 
-        client.try_register_watcher(&admin, &w1).unwrap();
-        client.try_register_watcher(&admin, &w2).unwrap();
-        client.try_register_watcher(&admin, &w3).unwrap();
+        client.register_watcher(&admin, &w1, &None, &None);
+        client.register_watcher(&admin, &w2, &None, &None);
+        client.register_watcher(&admin, &w3, &None, &None);
         assert_eq!(client.get_watchers().len(), 3);
 
-        client.try_remove_watcher(&admin, &w1).unwrap();
-        client.try_remove_watcher(&admin, &w2).unwrap();
-        client.try_remove_watcher(&admin, &w3).unwrap();
+        client.remove_watcher(&admin, &w1);
+        client.remove_watcher(&admin, &w2);
+        client.remove_watcher(&admin, &w3);
         assert_eq!(client.get_watchers().len(), 0);
+        assert_eq!(client.get_watcher_count(), 0);
     }
 
     // 10. get_admin returns correct admin
     #[test]
     fn test_get_admin() {
         let (_env, admin, client) = setup();
-        assert_eq!(client.get_admin(), admin);
+        assert_eq!(client.get_admin().unwrap(), admin);
     }
 
     #[test]
     fn test_get_admin_uninitialized() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(WatcherRegistry, ());
+        let contract_id = env.register(crate::WatcherRegistry, ());
         let client = WatcherRegistryClient::new(&env, &contract_id);
 
         assert_eq!(
             client.try_get_admin().unwrap_err().unwrap(),
+            ContractError::NotInitialized
+        );
+        assert_eq!(
+            client.try_get_admins().unwrap_err().unwrap(),
             ContractError::NotInitialized
         );
     }
@@ -1082,12 +1394,12 @@ mod tests {
     fn test_get_admin_not_initialized() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(WatcherRegistry, ());
+        let contract_id = env.register(crate::WatcherRegistry, ());
         let client = WatcherRegistryClient::new(&env, &contract_id);
         client.get_admin();
     }
 
-    // 12. clear_all_watchers removes all watchers
+    // 12. clear_all_watchers removes all watchers and their records
     #[test]
     fn test_clear_all_watchers() {
         let (env, admin, client) = setup();
@@ -1095,19 +1407,21 @@ mod tests {
         let w2 = Address::generate(&env);
         let w3 = Address::generate(&env);
 
-        client.try_register_watcher(&admin, &w1).unwrap();
-        client.try_register_watcher(&admin, &w2).unwrap();
-        client.try_register_watcher(&admin, &w3).unwrap();
+        client.register_watcher(&admin, &w1, &None, &None);
+        client.register_watcher(&admin, &w2, &None, &None);
+        client.register_watcher(&admin, &w3, &None, &None);
         assert_eq!(client.get_watchers().len(), 3);
 
-        assert_eq!(
-            client.try_clear_all_watchers(&admin).unwrap(),
-            Ok(())
-        );
+        assert_eq!(client.try_clear_all_watchers(&admin).unwrap(), Ok(()));
         assert_eq!(client.get_watchers().len(), 0);
+        assert_eq!(client.get_watcher_count(), 0);
         assert!(!client.is_authorized(&w1));
         assert!(!client.is_authorized(&w2));
         assert!(!client.is_authorized(&w3));
+        assert_eq!(client.get_watcher_info(&w1), None);
+        assert_eq!(client.get_watcher_registered_at(&w2), None);
+        // One remove event per watcher was emitted.
+        assert_eq!(remove_event_count(&env), 3);
     }
 
     // 13. clear_all_watchers rejects non-admin
@@ -1116,13 +1430,10 @@ mod tests {
         let (env, admin, client) = setup();
         let attacker = Address::generate(&env);
 
-        client.try_register_watcher(&admin, &Address::generate(&env)).unwrap();
+        client.register_watcher(&admin, &Address::generate(&env), &None, &None);
 
         assert_eq!(
-            client
-                .try_clear_all_watchers(&attacker)
-                .unwrap_err()
-                .unwrap(),
+            client.try_clear_all_watchers(&attacker).unwrap_err().unwrap(),
             ContractError::Unauthorized
         );
         assert_eq!(client.get_watchers().len(), 1);
@@ -1131,12 +1442,9 @@ mod tests {
     // 14. clear_all_watchers on empty list is a no-op (does not error)
     #[test]
     fn test_clear_all_watchers_empty() {
-        let (env, admin, client) = setup();
+        let (_env, admin, client) = setup();
 
-        assert_eq!(
-            client.try_clear_all_watchers(&admin).unwrap(),
-            Ok(())
-        );
+        assert_eq!(client.try_clear_all_watchers(&admin).unwrap(), Ok(()));
         assert_eq!(client.get_watchers().len(), 0);
     }
 
@@ -1153,7 +1461,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .try_register_watcher(&admin, &watcher)
+                .try_register_watcher(&admin, &watcher, &None, &None)
                 .unwrap_err()
                 .unwrap(),
             ContractError::Unauthorized
@@ -1162,7 +1470,7 @@ mod tests {
 
     // ── Multi-admin tests ─────────────────────────────────────────────────────
 
-    // 13. add_admin — second admin can perform privileged operations
+    // 16. add_admin — second admin can perform privileged operations
     #[test]
     fn test_add_admin_grants_privileges() {
         let (env, admin, client) = setup();
@@ -1173,32 +1481,36 @@ mod tests {
 
         // second admin can now register watchers
         assert_eq!(
-            client.try_register_watcher(&second_admin, &watcher).unwrap(),
+            client
+                .try_register_watcher(&second_admin, &watcher, &None, &None)
+                .unwrap(),
             Ok(())
         );
         assert!(client.is_authorized(&watcher));
     }
 
-    // 14. add_admin is idempotent
+    // 17. add_admin is idempotent
     #[test]
     fn test_add_admin_idempotent() {
         let (env, admin, client) = setup();
         let second_admin = Address::generate(&env);
 
-        client.try_add_admin(&admin, &second_admin).unwrap();
-        client.try_add_admin(&admin, &second_admin).unwrap();
+        client.add_admin(&admin, &second_admin);
+        client.add_admin(&admin, &second_admin);
 
-        assert_eq!(client.get_admins().len(), 2);
+        assert_eq!(client.get_admins().unwrap().len(), 2);
+        assert!(client.is_admin(&admin));
+        assert!(client.is_admin(&second_admin));
     }
 
-    // 15. remove_admin — removed admin loses privileges
+    // 18. remove_admin — removed admin loses privileges
     #[test]
     fn test_remove_admin_revokes_privileges() {
         let (env, admin, client) = setup();
         let second_admin = Address::generate(&env);
         let watcher = Address::generate(&env);
 
-        client.try_add_admin(&admin, &second_admin).unwrap();
+        client.add_admin(&admin, &second_admin);
         assert_eq!(
             client.try_remove_admin(&admin, &second_admin).unwrap(),
             Ok(())
@@ -1206,31 +1518,42 @@ mod tests {
 
         assert_eq!(
             client
-                .try_register_watcher(&second_admin, &watcher)
+                .try_register_watcher(&second_admin, &watcher, &None, &None)
                 .unwrap_err()
                 .unwrap(),
             ContractError::Unauthorized
         );
     }
 
-    // 16. remove_admin — cannot remove the last admin
+    // 19. remove_admin — cannot remove the last admin
     #[test]
     fn test_remove_last_admin_rejected() {
-        let (env, admin, client) = setup();
+        let (_env, admin, client) = setup();
 
         assert_eq!(
-            client
-                .try_remove_admin(&admin, &admin)
-                .unwrap_err()
-                .unwrap(),
+            client.try_remove_admin(&admin, &admin).unwrap_err().unwrap(),
             ContractError::LastAdmin
         );
+    }
+
+    // remove_admin — non-admin target is refused with NotAdmin (#454)
+    #[test]
+    fn test_remove_admin_target_not_admin() {
+        let (env, admin, client) = setup();
+        let second_admin = Address::generate(&env);
+        let stranger = Address::generate(&env);
+
+        client.add_admin(&admin, &second_admin);
+        assert_eq!(
+            client.try_remove_admin(&admin, &stranger).unwrap_err().unwrap(),
+            ContractError::NotAdmin
+        );
+        assert_eq!(client.get_admins().unwrap().len(), 2);
     }
 
     // remove_admin — self-removal succeeds when another admin remains
     #[test]
     fn test_admin_self_remove_with_other_admin() {
-        use soroban_sdk::IntoVal;
         let (env, admin, client) = setup();
         let second_admin = Address::generate(&env);
         client.add_admin(&admin, &second_admin);
@@ -1241,26 +1564,27 @@ mod tests {
         let (_, topics, _) = env.events().all().last().unwrap();
         assert_eq!(
             topics,
-            (symbol_short!("admin"), soroban_sdk::Symbol::new(&env, "self_remove")).into_val(&env)
+            (symbol_short!("admin"), Symbol::new(&env, "self_remove")).into_val(&env)
         );
 
         assert!(!client.is_admin(&admin));
         assert!(client.is_admin(&second_admin));
     }
 
-    // 17. get_admins returns all admins
+    // 20. get_admins returns all admins
     #[test]
     fn test_get_admins() {
         let (env, admin, client) = setup();
         let second_admin = Address::generate(&env);
 
-        client.try_add_admin(&admin, &second_admin).unwrap();
+        client.add_admin(&admin, &second_admin);
 
-        let admins = client.get_admins();
+        let admins = client.get_admins().unwrap();
         assert_eq!(admins.len(), 2);
+        assert_eq!(admins, vec![&env, admin.clone(), second_admin.clone()]);
     }
 
-    // 18. non-admin cannot add_admin
+    // 21. non-admin cannot add_admin
     #[test]
     fn test_add_admin_unauthorized() {
         let (env, _admin, client) = setup();
@@ -1268,86 +1592,68 @@ mod tests {
         let victim = Address::generate(&env);
 
         assert_eq!(
-            client
-                .try_add_admin(&attacker, &victim)
-                .unwrap_err()
-                .unwrap(),
+            client.try_add_admin(&attacker, &victim).unwrap_err().unwrap(),
             ContractError::Unauthorized
         );
     }
 
-    // 19. non-admin cannot remove_admin
+    // 22. non-admin cannot remove_admin
     #[test]
     fn test_remove_admin_unauthorized() {
         let (env, admin, client) = setup();
         let attacker = Address::generate(&env);
 
         assert_eq!(
-            client
-                .try_remove_admin(&attacker, &admin)
-                .unwrap_err()
-                .unwrap(),
+            client.try_remove_admin(&attacker, &admin).unwrap_err().unwrap(),
             ContractError::Unauthorized
         );
     }
 
-    // 20. add_admin emits event
+    // 23. add_admin / remove_admin / remove_watcher emit events
     #[test]
-    fn test_add_admin_emits_event() {
+    fn test_admin_and_watcher_events_are_emitted() {
         let (env, admin, client) = setup();
         let second_admin = Address::generate(&env);
-
-        client.add_admin(&admin, &second_admin);
-
-        // At least one event was emitted (the add event)
-        assert!(!env.events().all().is_empty());
-    }
-
-    // 21. remove_admin emits event
-    #[test]
-    fn test_remove_admin_emits_event() {
-        let (env, admin, client) = setup();
-        let second_admin = Address::generate(&env);
-
-        client.add_admin(&admin, &second_admin);
-        client.remove_admin(&admin, &second_admin);
-
-        assert!(!env.events().all().is_empty());
-    }
-
-    // 22. remove_watcher emits event
-    #[test]
-    fn test_remove_watcher_emits_event() {
-        let (env, admin, client) = setup();
         let watcher = Address::generate(&env);
 
-        client.register_watcher(&admin, &watcher);
-        client.remove_watcher(&admin, &watcher);
+        client.add_admin(&admin, &second_admin);
+        let (_, add_topics, _) = env.events().all().last().unwrap();
+        assert_eq!(
+            add_topics,
+            (symbol_short!("admin"), symbol_short!("add")).into_val(&env)
+        );
 
-        assert!(!env.events().all().is_empty());
+        client.remove_admin(&admin, &second_admin);
+        let (_, remove_topics, _) = env.events().all().last().unwrap();
+        assert_eq!(
+            remove_topics,
+            (symbol_short!("admin"), symbol_short!("remove")).into_val(&env)
+        );
+
+        client.register_watcher(&admin, &watcher, &None, &None);
+        client.remove_watcher(&admin, &watcher);
+        assert!(remove_event_count(&env) >= 1);
     }
 
-    // 23. remove_watcher event has the correct topic and data shape
+    // 24. remove_watcher event has the correct topic and data shape
     #[test]
     fn test_remove_watcher_event_shape() {
         let (env, admin, client) = setup();
         let watcher = Address::generate(&env);
 
-        client.register_watcher(&admin, &watcher);
+        client.register_watcher(&admin, &watcher, &None, &None);
         client.remove_watcher(&admin, &watcher);
 
-        let events = env.events().all();
-        // Find an event with exactly 2 topics (watcher.remove shape)
-        let remove_event = events.iter().find(|(_, topics, _)| topics.len() == 2);
-        assert!(remove_event.is_some(), "expected a watcher.remove event");
-
-        // Verify data is the watcher address
-        let (_, _, data) = remove_event.unwrap();
+        let (_, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(
+            topics,
+            (symbol_short!("watcher"), symbol_short!("remove")).into_val(&env)
+        );
         let emitted_watcher: Address = soroban_sdk::FromVal::from_val(&env, &data);
         assert_eq!(emitted_watcher, watcher);
     }
 
-    // 24. remove_watcher on a non-registered address returns WatcherNotFound, no event
+    // 25. remove_watcher on a non-registered address returns WatcherNotFound, no event
     #[test]
     fn test_remove_watcher_not_registered_no_event() {
         let (env, admin, client) = setup();
@@ -1357,78 +1663,136 @@ mod tests {
             client.try_remove_watcher(&admin, &stranger),
             Err(Ok(ContractError::WatcherNotFound))
         );
-        assert_eq!(env.events().all().len(), 0);
+        assert_eq!(remove_event_count(&env), 0);
         assert!(!client.is_authorized(&stranger));
     }
 
+    // 26. watcher records: label, registration timestamp, registrar, expiry
     #[test]
-    fn test_clear_all_watchers_resets_count() {
+    fn test_watcher_info_roundtrip() {
         let (env, admin, client) = setup();
-        for _ in 0..3 {
-            client.register_watcher(&admin, &Address::generate(&env), &None);
-        }
-        assert_eq!(client.get_watcher_count(), 3);
-        client.clear_all_watchers(&admin);
+        let watcher = Address::generate(&env);
+        let label = String::from_str(&env, "node-eu-1");
+
+        env.ledger().set_timestamp(1_234);
+        client.register_watcher(&admin, &watcher, &Some(9_999), &Some(label.clone()));
+
+        let info = client.get_watcher_info(&watcher).unwrap();
+        assert_eq!(info.address, watcher);
+        assert_eq!(info.label, label);
+        assert_eq!(info.registered_at, 1_234);
+        assert_eq!(info.registered_by, admin);
+        assert_eq!(info.expires_at, Some(9_999));
+        assert_eq!(client.get_watcher_registered_at(&watcher), Some(1_234));
+    }
+
+    // 27. labels longer than MAX_LABEL_BYTES are rejected
+    #[test]
+    fn test_register_watcher_label_too_long() {
+        let (env, admin, client) = setup();
+        let watcher = Address::generate(&env);
+        let long_label = String::from_str(
+            &env,
+            "0123456789012345678901234567890123456789012345678901234567890123456789",
+        );
+
+        assert_eq!(
+            client
+                .try_register_watcher(&admin, &watcher, &None, &Some(long_label))
+                .unwrap_err()
+                .unwrap(),
+            ContractError::LabelTooLong
+        );
+        assert!(!client.is_watcher_authorized(&watcher));
         assert_eq!(client.get_watcher_count(), 0);
     }
 
+    // 28. renew_watcher clears the expiry when new_expiry is None (#622)
     #[test]
-    fn test_register_watcher_limit_enforced() {
+    fn test_renew_watcher_none_clears_expiry() {
         let (env, admin, client) = setup();
-        for _ in 0..MAX_WATCHERS {
-            client.register_watcher(&admin, &Address::generate(&env), &None);
-        }
-        assert_eq!(client.get_watcher_count(), MAX_WATCHERS);
+        let watcher = Address::generate(&env);
+
+        env.ledger().set_timestamp(100);
+        client.register_watcher(&admin, &watcher, &Some(200), &None);
+        assert_eq!(client.get_watcher_info(&watcher).unwrap().expires_at, Some(200));
+
+        client.renew_watcher(&admin, &watcher, &None);
+
+        let info = client.get_watcher_info(&watcher).unwrap();
+        assert_eq!(info.expires_at, None);
+        assert_eq!(info.registered_at, 100);
+        assert!(client.is_watcher_authorized(&watcher));
+
+        // Still authorized well past the old expiry.
+        env.ledger().set_timestamp(1_000_000);
+        assert!(client.is_watcher_authorized(&watcher));
+    }
+
+    // 29. renew_watcher overwrites an existing expiry
+    #[test]
+    fn test_renew_watcher_extends_expiry() {
+        let (env, admin, client) = setup();
+        let watcher = Address::generate(&env);
+
+        env.ledger().set_timestamp(100);
+        client.register_watcher(&admin, &watcher, &Some(200), &None);
+        client.renew_watcher(&admin, &watcher, &Some(5_000));
+
+        assert_eq!(client.get_watcher_info(&watcher).unwrap().expires_at, Some(5_000));
+        env.ledger().set_timestamp(4_999);
+        assert!(client.is_watcher_authorized(&watcher));
+        env.ledger().set_timestamp(5_001);
+        assert!(!client.is_watcher_authorized(&watcher));
+    }
+
+    // 30. renew_watcher on an unregistered watcher returns WatcherNotFound
+    #[test]
+    fn test_renew_watcher_not_found() {
+        let (env, _admin, client) = setup();
+        let stranger = Address::generate(&env);
+
         assert_eq!(
-            client.try_register_watcher(&admin, &Address::generate(&env), &None),
-            Err(Ok(ContractError::WatcherLimitExceeded))
+            client.try_renew_watcher(&stranger, &stranger, &None),
+            Err(Ok(ContractError::WatcherNotFound))
         );
     }
 
-    /// Data of the most recent `("watcher", "capacity")` event in the host buffer.
-    /// Only meaningful immediately after the contract call that emitted it.
-    fn capacity_event_data(env: &Env) -> Option<(u32, u32)> {
-        let expected: Vec<Val> =
-            (symbol_short!("watcher"), symbol_short!("capacity")).into_val(env);
-        for (_, topics, data) in env.events().all().iter() {
-            if topics == expected {
-                return Some(<(u32, u32)>::from_val(env, &data));
-            }
-        }
-        None
-    }
-
+    // 31. capacity event threshold behaviour
     #[test]
     fn test_capacity_event_not_emitted_below_threshold() {
         let (env, admin, client) = setup();
-        client.register_watcher(&admin, &Address::generate(&env), &None);
+        client.register_watcher(&admin, &Address::generate(&env), &None, &None);
         assert!(capacity_event_data(&env).is_none());
     }
 
     #[test]
     fn test_capacity_event_emitted_at_threshold() {
         let (env, admin, client) = setup();
-        let threshold = MAX_WATCHERS * CAPACITY_WARN_PERCENT / 100;
+        let threshold = crate::MAX_WATCHERS * crate::CAPACITY_WARN_PERCENT / 100;
         for _ in 0..threshold - 1 {
-            client.register_watcher(&admin, &Address::generate(&env), &None);
+            client.register_watcher(&admin, &Address::generate(&env), &None, &None);
         }
         // The call that registers number `threshold - 1` must not emit.
         assert!(capacity_event_data(&env).is_none());
 
-        client.register_watcher(&admin, &Address::generate(&env), &None);
-        assert_eq!(capacity_event_data(&env), Some((threshold, MAX_WATCHERS)));
+        client.register_watcher(&admin, &Address::generate(&env), &None, &None);
+        assert_eq!(capacity_event_data(&env), Some((threshold, crate::MAX_WATCHERS)));
     }
 
     #[test]
     fn test_capacity_event_not_emitted_on_removal() {
         let (env, admin, client) = setup();
-        let threshold = MAX_WATCHERS * CAPACITY_WARN_PERCENT / 100;
+        let threshold = crate::MAX_WATCHERS * crate::CAPACITY_WARN_PERCENT / 100;
         let mut last = Address::generate(&env);
         for _ in 0..threshold {
             last = Address::generate(&env);
-            client.register_watcher(&admin, &last, &None);
+            client.register_watcher(&admin, &last, &None, &None);
         }
-        assert_eq!(capacity_event_data(&env), Some((threshold, MAX_WATCHERS)));
+        assert_eq!(
+            capacity_event_data(&env),
+            Some((threshold, crate::MAX_WATCHERS))
+        );
 
         client.remove_watcher(&admin, &last);
         assert!(capacity_event_data(&env).is_none());
@@ -1437,11 +1801,11 @@ mod tests {
     #[test]
     fn test_batch_capacity_event_when_batch_crosses_threshold() {
         let (env, admin, client) = setup();
-        let threshold = MAX_WATCHERS * CAPACITY_WARN_PERCENT / 100;
-        let batch_size = MAX_BATCH_SIZE;
+        let threshold = crate::MAX_WATCHERS * crate::CAPACITY_WARN_PERCENT / 100;
+        let batch_size = crate::MAX_BATCH_SIZE;
         let batches = threshold / batch_size;
         let make_batch = |env: &Env| {
-            let mut batch: Vec<Address> = vec![env];
+            let mut batch: soroban_sdk::Vec<Address> = vec![env];
             for _ in 0..batch_size {
                 batch.push_back(Address::generate(env));
             }
@@ -1455,19 +1819,22 @@ mod tests {
 
         client.batch_register_watchers(&admin, &make_batch(&env));
         // Read the event before any other contract call resets the buffer.
-        assert_eq!(capacity_event_data(&env), Some((threshold, MAX_WATCHERS)));
+        assert_eq!(
+            capacity_event_data(&env),
+            Some((threshold, crate::MAX_WATCHERS))
+        );
         assert_eq!(client.get_watcher_count(), threshold);
     }
 
-    // 25. get_watcher_count decrements correctly after remove_watcher
+    // 32. get_watcher_count decrements correctly after remove_watcher
     #[test]
     fn test_watcher_count_decrements_on_remove() {
         let (env, admin, client) = setup();
         let w1 = Address::generate(&env);
         let w2 = Address::generate(&env);
 
-        client.register_watcher(&admin, &w1);
-        client.register_watcher(&admin, &w2);
+        client.register_watcher(&admin, &w1, &None, &None);
+        client.register_watcher(&admin, &w2, &None, &None);
         assert_eq!(client.get_watcher_count(), 2);
 
         client.remove_watcher(&admin, &w1);
@@ -1477,24 +1844,48 @@ mod tests {
         assert_eq!(client.get_watcher_count(), 0);
     }
 
+    // 33. register_watcher_limit_enforced
+    #[test]
+    fn test_register_watcher_limit_enforced() {
+        let (env, admin, client) = setup();
+        for _ in 0..crate::MAX_WATCHERS {
+            client.register_watcher(&admin, &Address::generate(&env), &None, &None);
+        }
+        assert_eq!(client.get_watcher_count(), crate::MAX_WATCHERS);
+        assert_eq!(
+            client
+                .try_register_watcher(&admin, &Address::generate(&env), &None, &None),
+            Err(Ok(ContractError::WatcherLimitExceeded))
+        );
+        assert_eq!(
+            client.get_watcher_count(),
+            crate::MAX_WATCHERS,
+            "a rejected registration must not change the count"
+        );
+    }
+
     // ── replace_watcher tests ─────────────────────────────────────────────────
 
-    // 26. Happy path — replace_watcher swaps old for new
+    // 34. Happy path — replace_watcher swaps old for new
     #[test]
     fn test_replace_watcher_happy_path() {
         let (env, admin, client) = setup();
         let old = Address::generate(&env);
         let new = Address::generate(&env);
 
-        client.register_watcher(&admin, &old);
-        assert_eq!(client.try_replace_watcher(&admin, &old, &new).unwrap(), Ok(()));
+        client.register_watcher(&admin, &old, &None, &None);
+        assert_eq!(
+            client.try_replace_watcher(&admin, &old, &new).unwrap(),
+            Ok(())
+        );
 
         assert!(!client.is_authorized(&old));
         assert!(client.is_authorized(&new));
         assert_eq!(client.get_watcher_count(), 1);
+        assert_eq!(client.get_watcher_registered_at(&old), None);
     }
 
-    // 27. replace_watcher errors with WatcherNotFound when old is not registered
+    // 35. replace_watcher errors with WatcherNotFound when old is not registered
     #[test]
     fn test_replace_watcher_old_not_found() {
         let (env, admin, client) = setup();
@@ -1507,7 +1898,7 @@ mod tests {
         );
     }
 
-    // 28. replace_watcher rejects non-admin
+    // 36. replace_watcher rejects non-admin
     #[test]
     fn test_replace_watcher_unauthorized() {
         let (env, admin, client) = setup();
@@ -1515,52 +1906,62 @@ mod tests {
         let new = Address::generate(&env);
         let attacker = Address::generate(&env);
 
-        client.register_watcher(&admin, &old);
+        client.register_watcher(&admin, &old, &None, &None);
         assert_eq!(
-            client.try_replace_watcher(&attacker, &old, &new).unwrap_err().unwrap(),
+            client
+                .try_replace_watcher(&attacker, &old, &new)
+                .unwrap_err()
+                .unwrap(),
             ContractError::Unauthorized
         );
     }
 
-    // 29. replace_watcher when new_watcher is already registered — does not under-count
+    // 37. replace_watcher when new_watcher is already registered — does not under-count
     #[test]
     fn test_replace_watcher_new_already_registered() {
         let (env, admin, client) = setup();
         let old = Address::generate(&env);
         let new = Address::generate(&env);
 
-        client.register_watcher(&admin, &old);
-        client.register_watcher(&admin, &new);
+        client.register_watcher(&admin, &old, &None, &None);
+        client.register_watcher(&admin, &new, &None, &None);
         assert_eq!(client.get_watcher_count(), 2);
 
-        assert_eq!(client.try_replace_watcher(&admin, &old, &new).unwrap(), Ok(()));
+        assert_eq!(
+            client.try_replace_watcher(&admin, &old, &new).unwrap(),
+            Ok(())
+        );
 
         assert!(!client.is_authorized(&old));
         assert!(client.is_authorized(&new));
         assert_eq!(client.get_watcher_count(), 2);
     }
 
-    // 30. replace_watcher emits watcher.remove and watcher.replace events
+    // 38. replace_watcher emits watcher.remove and watcher.replace events
     #[test]
     fn test_replace_watcher_emits_events() {
-        use soroban_sdk::testutils::Events as _;
-
         let (env, admin, client) = setup();
         let old = Address::generate(&env);
         let new = Address::generate(&env);
 
-        client.register_watcher(&admin, &old);
+        client.register_watcher(&admin, &old, &None, &None);
         client.replace_watcher(&admin, &old, &new);
 
-        // At least two events emitted (remove + replace)
-        assert!(env.events().all().len() >= 2);
+        let (_, topics, _) = env.events().all().last().unwrap();
+        assert_eq!(
+            topics,
+            (symbol_short!("watcher"), symbol_short!("replace")).into_val(&env)
+        );
+        assert!(remove_event_count(&env) >= 1);
     }
-    // 31. is_admin returns true for registered admins, false for non-admins, and false when uninitialized
+
+    // 39. is_admin returns true for registered admins, false for non-admins,
+    //     and false when uninitialized
     #[test]
     fn test_is_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(WatcherRegistry, ());
+        let contract_id = env.register(crate::WatcherRegistry, ());
         let client = WatcherRegistryClient::new(&env, &contract_id);
 
         let admin1 = Address::generate(&env);
@@ -1586,23 +1987,94 @@ mod tests {
         assert!(!client.is_admin(&non_admin));
     }
 
-    // 32. Issue #379: replace_watcher when new_watcher is already present does not under-count
+    // 40. Pause blocks mutations but keeps reads alive (#623 read-side check)
     #[test]
-    fn test_replace_watcher_already_present_does_not_under_count() {
+    fn test_pause_blocks_mutations_and_keeps_reads() {
         let (env, admin, client) = setup();
-        let old = Address::generate(&env);
-        let new = Address::generate(&env);
+        let watcher = Address::generate(&env);
 
-        client.register_watcher(&admin, &old);
-        client.register_watcher(&admin, &new);
-        let count_before = client.get_watcher_count();
+        client.register_watcher(&admin, &watcher, &None, &None);
 
-        client.replace_watcher(&admin, &old, &new);
+        client.set_paused(&admin, &true);
+        assert!(client.is_paused());
 
         assert_eq!(
-            client.get_watcher_count(),
-            count_before,
-            "watcher count must not decrement when replacing with an already-registered watcher"
+            client
+                .try_register_watcher(&admin, &Address::generate(&env), &None, &None),
+            Err(Ok(ContractError::ContractPaused))
         );
+        assert_eq!(
+            client.try_remove_watcher(&admin, &watcher),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        assert_eq!(
+            client.try_renew_watcher(&admin, &watcher, &None),
+            Err(Ok(ContractError::ContractPaused))
+        );
+
+        // Reads keep working while paused.
+        assert!(client.is_watcher_authorized(&watcher));
+        assert_eq!(client.get_watcher_count(), 1);
+        assert_eq!(client.get_all_watchers().len(), 1);
+        assert!(client.get_watcher_info(&watcher).is_some());
+
+        client.set_paused(&admin, &false);
+        assert!(!client.is_paused());
+        assert_eq!(
+            client.try_remove_watcher(&admin, &watcher).unwrap(),
+            Ok(())
+        );
+    }
+
+    // 41. set_paused is idempotent and only emits on a real transition (#446)
+    #[test]
+    fn test_set_paused_idempotent_event() {
+        let (env, admin, client) = setup();
+
+        client.set_paused(&admin, &true);
+        let (_, first_topics, _) = env.events().all().last().unwrap();
+        assert_eq!(
+            first_topics,
+            (symbol_short!("admin"), symbol_short!("pause")).into_val(&env)
+        );
+
+        // Repeating the same value emits nothing new.
+        let events_before = env.events().all().len();
+        client.set_paused(&admin, &true);
+        assert_eq!(env.events().all().len(), events_before);
+
+        client.set_paused(&admin, &false);
+        let (_, unpause_topics, _) = env.events().all().last().unwrap();
+        assert_eq!(
+            unpause_topics,
+            (symbol_short!("admin"), symbol_short!("unpause")).into_val(&env)
+        );
+    }
+
+    // 42. batch_register_watchers counts, skips duplicates and enforces the batch cap
+    #[test]
+    fn test_batch_register_watchers_semantics() {
+        let (env, admin, client) = setup();
+        let w1 = Address::generate(&env);
+        let w2 = Address::generate(&env);
+
+        let batch = vec![&env, w1.clone(), w1.clone(), w2.clone()];
+        assert_eq!(client.batch_register_watchers(&admin, &batch), 2);
+        assert_eq!(client.get_watcher_count(), 2);
+        assert!(client.is_watcher_authorized(&w1));
+
+        // Re-registering the same addresses adds nothing.
+        assert_eq!(client.batch_register_watchers(&admin, &batch), 0);
+
+        // Oversized batches are rejected atomically.
+        let mut oversized = vec![&env];
+        for _ in 0..crate::MAX_BATCH_SIZE + 1 {
+            oversized.push_back(Address::generate(&env));
+        }
+        assert_eq!(
+            client.try_batch_register_watchers(&admin, &oversized),
+            Err(Ok(ContractError::BatchTooLarge))
+        );
+        assert_eq!(client.get_watcher_count(), 2);
     }
 }
