@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `is_watcher_authorized` across many watchers, removals, and expiry (#485).
 //!
 //! The check currently reads the full watcher list on every call. These tests pin the result
@@ -27,7 +28,7 @@ fn every_registered_watcher_is_authorized() {
     let mut watchers: Vec<Address> = Vec::new(&env);
     for _ in 0..WATCHERS {
         let w = Address::generate(&env);
-        client.register_watcher(&admin, &w, &None);
+        client.register_watcher(&admin, &w, &None, &None);
         watchers.push_back(w);
     }
     for w in watchers.iter() {
@@ -39,7 +40,7 @@ fn every_registered_watcher_is_authorized() {
 fn unknown_address_is_not_authorized() {
     let (env, client, admin) = setup();
     for _ in 0..WATCHERS {
-        client.register_watcher(&admin, &Address::generate(&env), &None);
+        client.register_watcher(&admin, &Address::generate(&env), &None, &None);
     }
     assert!(!client.is_watcher_authorized(&Address::generate(&env)));
 }
@@ -50,7 +51,7 @@ fn removing_one_watcher_does_not_affect_the_others() {
     let mut watchers: Vec<Address> = Vec::new(&env);
     for _ in 0..WATCHERS {
         let w = Address::generate(&env);
-        client.register_watcher(&admin, &w, &None);
+        client.register_watcher(&admin, &w, &None, &None);
         watchers.push_back(w);
     }
 
@@ -72,8 +73,8 @@ fn expired_watcher_is_rejected_and_live_one_is_kept() {
 
     let expiring = Address::generate(&env);
     let lasting = Address::generate(&env);
-    client.register_watcher(&admin, &expiring, &Some(2_000));
-    client.register_watcher(&admin, &lasting, &None);
+    client.register_watcher(&admin, &expiring, &Some(2_000), &None);
+    client.register_watcher(&admin, &lasting, &None, &None);
 
     assert!(client.is_watcher_authorized(&expiring));
 

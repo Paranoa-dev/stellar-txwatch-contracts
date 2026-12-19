@@ -1,7 +1,7 @@
 {
-  "name": "@tx-wat/watcher-registry",
+  "name": "@tx-wat/watcher-registry-bindings",
   "version": "0.1.0",
-  "description": "TypeScript bindings for the stellar-txwatch WatcherRegistry Soroban contract",
+  "description": "TypeScript bindings for the WatcherRegistry Soroban smart contract",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
   "types": "dist/index.d.ts",
@@ -18,7 +18,8 @@
   ],
   "scripts": {
     "build": "tsc --project tsconfig.json",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "publish-bindings": "npm publish --access public"
   },
   "keywords": [
     "stellar",

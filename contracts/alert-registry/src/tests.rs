@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use crate::AlertRegistry;
 use crate::ContractError;
 use crate::AlertRegistryClient;

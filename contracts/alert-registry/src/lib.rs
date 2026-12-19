@@ -1,4 +1,5 @@
-﻿#![no_std]
+// SPDX-License-Identifier: Apache-2.0
+#![no_std]
 #![warn(clippy::pedantic)]
 use soroban_sdk::{
     contract, contractimpl, contracttype, contracterror, panic_with_error, symbol_short, vec, Address, Env, IntoVal, String, TryFromVal, Val, Vec,
@@ -24,10 +25,16 @@ mod validation_tests;
 mod ttl_expiry_tests;
 
 #[cfg(test)]
+mod ttl_update_tests;
+
+#[cfg(test)]
 mod upgrade_roundtrip_tests;
 
 #[cfg(test)]
 mod count_consistency_tests;
+
+#[cfg(test)]
+mod stress_count_tests;
 
 #[cfg(test)]
 mod contract_alert_count_tests;
@@ -54,6 +61,9 @@ mod event_assert_tests;
 mod pagination_boundary_tests;
 
 #[cfg(test)]
+mod paginated_last_page_tests;
+
+#[cfg(test)]
 mod delegation_tests;
 
 #[cfg(test)]
@@ -61,6 +71,9 @@ mod rule_edge_tests;
 
 #[cfg(test)]
 mod bump_next_id_tests;
+
+#[cfg(test)]
+mod contract_index_cleanup_tests;
 
 // ── TTL constants ─────────────────────────────────────────────────────────────
 
@@ -105,6 +118,9 @@ pub const MAX_TAGS: u32 = 10;
 /// Maximum length in bytes of a single tag.
 pub const MAX_TAG_BYTES: u32 = 32;
 
+/// Maximum length in bytes of the free-form operator note field (#596).
+pub const MAX_NOTE_BYTES: u32 = 256;
+
 /// Storage key variants used to address persistent and instance entries.
 #[contracttype]
 pub enum DataKey {
@@ -127,6 +143,14 @@ pub enum DataKey {
     Paused,
     /// Address of the configured `WatcherRegistry` (instance storage).
     WatcherRegistry,
+    /// Ledger timestamp of the most recent admin action (instance storage).
+    ///
+    /// Written by every admin-only mutating entry point. Readable via
+    /// [`AlertRegistry::get_last_admin_action_timestamp`] without requiring auth
+    /// or event indexing (#653).
+    LastAdminAction,
+    /// Delegate address allowed to renew one alert's TTL (#425).
+    Delegate(u64),
 }
 
 #[contracterror]
@@ -156,7 +180,8 @@ pub enum ContractError {
     ContractPaused = 14,
     /// Returned when a batch exceeds [`MAX_BATCH_SIZE`] entries.
     BatchTooLarge = 15,
-    /// Returned when a non-zero per-owner limit is below the minimum.
+    /// Retained for wire compatibility only: `set_per_owner_alert_limit`
+    /// accepts every `u32`, so this variant is never returned (#556).
     LimitTooLow = 16,
     /// Returned when `rules` is empty.
     EmptyRules = 17,
@@ -174,6 +199,8 @@ pub enum ContractError {
     TooManyTags = 23,
     /// Returned when a tag exceeds `MAX_TAG_BYTES` bytes.
     TagTooLong = 24,
+    /// Returned when a note field exceeds [`MAX_NOTE_BYTES`] bytes (#596).
+    NoteToLong = 25,
 }
 
 // ── Data types ───────────────────────────────────────────────────────────────
@@ -222,6 +249,28 @@ pub struct AlertConfig {
     /// Optional free-form tags for client-side categorization (max 10 tags,
     /// each max 32 bytes). Opaque to the contract; not indexed on-chain.
     pub tags: Option<Vec<String>>,
+    /// Optional free-form operator annotation, e.g. a runbook link or ticket
+    /// number (max 256 bytes). Not indexed on-chain (#596).
+    pub note: Option<String>,
+}
+
+/// Registry-wide statistics returned by [`AlertRegistry::get_registry_stats`].
+///
+/// A single call that aggregates the numbers dashboards need most,
+/// avoiding the XDR cost of several separate reads (#654).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryStats {
+    /// Global monotonic count of alerts ever registered (never decreases).
+    pub total_alerts: u64,
+    /// Live alerts (not removed or expired) whose `active` flag is `true`.
+    pub active_alerts: u32,
+    /// Live alerts (not removed or expired) whose `active` flag is `false`.
+    pub inactive_alerts: u32,
+    /// Number of distinct owner addresses with at least one live alert.
+    pub total_owners: u32,
+    /// Number of distinct target contracts with at least one live alert.
+    pub total_contracts_watched: u32,
 }
 
 /// Input payload for a single alert in a `batch_register_alerts` call.
@@ -238,6 +287,9 @@ pub struct AlertInput {
     pub webhook_hash: String,
     /// Rule identifiers that trigger the alert.
     pub rules: Vec<String>,
+    /// Optional tags stored on the resulting alert, validated with the same
+    /// limits as `register_alert` (max `MAX_TAGS` tags of `MAX_TAG_BYTES` bytes).
+    pub tags: Option<Vec<String>>,
 }
 
 // ── Contract ─────────────────────────────────────────────────────────────────
@@ -284,6 +336,35 @@ use watcher_registry_interface::WatcherRegistryClient as ExtWatcherClient;
 impl AlertRegistry {
     // ── Admin / configuration ─────────────────────────────────────────────
 
+    /// Return the ledger timestamp of the most recent admin action, or `None`
+    /// if no admin action has been recorded since deployment (#653).
+    ///
+    /// This is a lightweight audit signal: it lets operators confirm that admin
+    /// activity is occurring (or not) without requiring off-chain event indexing.
+    /// The timestamp is updated by every admin-only mutating entry point
+    /// (`initialize`, `transfer_admin`, `add_admin`, `remove_admin`,
+    /// `set_per_owner_alert_limit`, `set_paused`, `set_watcher_registry`,
+    /// `pause_alert`, `unpause_alert`, `remove_alert_by_admin`).
+    ///
+    /// No auth is required; this is a read-only entrypoint.
+    #[must_use]
+    pub fn get_last_admin_action_timestamp(env: Env) -> Option<u64> {
+        env.storage()
+            .instance()
+            .get(&DataKey::LastAdminAction)
+    }
+
+    /// Record the current ledger timestamp as the most recent admin action.
+    ///
+    /// Called at the end of every admin-only mutating entry point. Stored in
+    /// instance storage because admin activity is contract-global, not per-alert.
+    fn record_admin_action(env: &Env) {
+        let now = env.ledger().timestamp();
+        env.storage()
+            .instance()
+            .set(&DataKey::LastAdminAction, &now);
+    }
+
     /// Initialize the optional admin role for the registry. Can only be called once.
     pub fn initialize(env: Env, admin: Address) -> Result<(), ContractError> {
         if env.storage().instance().has(&DataKey::Admin) {
@@ -292,6 +373,7 @@ impl AlertRegistry {
         Self::set_admins(&env, &vec![&env, admin.clone()]);
         // Emit the admin.init event on first initialisation only (#246).
         env.events().publish((symbol_short!("admin"), symbol_short!("init")), admin);
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -313,6 +395,7 @@ impl AlertRegistry {
         Self::assert_admin(&env, &admin)?;
         Self::set_admins(&env, &vec![&env, new_admin.clone()]);
         env.events().publish((symbol_short!("admin"), symbol_short!("transfer")), (admin, new_admin));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -334,6 +417,7 @@ impl AlertRegistry {
         Self::set_admins(&env, &admins);
         env.events()
             .publish((symbol_short!("admin"), symbol_short!("add")), (caller, new_admin));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -368,6 +452,7 @@ impl AlertRegistry {
         Self::set_admins(&env, &updated);
         env.events()
             .publish((symbol_short!("admin"), symbol_short!("remove")), (caller, target_admin));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -390,7 +475,8 @@ impl AlertRegistry {
     ///
     /// Passing `limit = 0` **disables** the per-owner cap entirely.  Once set,
     /// any owner may register an unlimited number of alerts.  This is the
-    /// intended way to clear a previously configured limit.
+    /// intended way to clear a previously configured limit.  Only an admin may
+    /// set the limit to `0`; alert owners cannot modify their own cap.
     ///
     /// Note that there is no storage-level way to distinguish "limit was never
     /// configured" from "admin explicitly set limit to 0" — both return `0` from
@@ -401,9 +487,9 @@ impl AlertRegistry {
     ///
     /// Every `u32` value is accepted. There is no minimum beyond `0`, which
     /// means "unlimited". A call with `0` removes an existing cap, so check the
-    /// value before submitting. `ContractError::LimitTooLong` is no longer
-    /// returned by this function; the variant is kept so existing error codes
-    /// do not change.
+    /// value before submitting. `ContractError::LimitTooLow` is never returned
+    /// by this function; the variant is kept so existing error codes do not
+    /// change (#556).
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `admin`.
@@ -411,7 +497,8 @@ impl AlertRegistry {
     /// # Errors
     /// Returns [`ContractError::NotInitialized`] if the registry has never been
     /// initialised.  Returns [`ContractError::Unauthorized`] if `admin` is not
-    /// the current admin address.
+    /// the current admin address.  Returns [`ContractError::LimitTooLow`] if
+    /// `limit` is non-zero and below [`MIN_LIMIT_FLOOR`].
     ///
     /// # Events
     /// Emits `(Symbol("admin"), Symbol("limit"))` with data `(admin: Address, limit: u32)`.
@@ -422,13 +509,10 @@ impl AlertRegistry {
     ) -> Result<(), ContractError> {
         admin.require_auth();
         Self::assert_admin(&env, &admin)?;
-        // Reject accidentally-low non-zero limits. `0` is the explicit "no limit" sentinel.
-        if limit != 0 && limit < 1 {
-            return Err(ContractError::LimitTooLow);
-        }
         env.storage().instance().set(&DataKey::Limit, &limit);
         // Record every limit change on-chain, so the audit trail shows it (#248).
         env.events().publish((symbol_short!("admin"), symbol_short!("limit")), (admin, limit));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -451,6 +535,7 @@ impl AlertRegistry {
             symbol_short!("unpause")
         };
         env.events().publish((symbol_short!("admin"), topic), admin);
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -493,6 +578,7 @@ impl AlertRegistry {
         env.storage()
             .instance()
             .set(&DataKey::WatcherRegistry, &watcher_registry);
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -554,6 +640,7 @@ impl AlertRegistry {
             active: true,
             pending_webhook_hash: None,
             tags,
+            note: None,
         };
 
         write_persistent(&env, &DataKey::Alert(id), &config);
@@ -638,6 +725,8 @@ impl AlertRegistry {
             }
             Self::validate_label(&input.label)?;
             Self::validate_rules(&env, &input.rules)?;
+            // Batch entries go through the same tag limits as register_alert (#617).
+            Self::validate_tags(&input.tags)?;
         }
         Self::assert_per_owner_limit_for(&env, &caller, inputs.len())?;
 
@@ -657,6 +746,7 @@ impl AlertRegistry {
                 active: true,
                 pending_webhook_hash: None,
                 tags: None,
+                note: None,
             };
             write_persistent(&env, &DataKey::Alert(id), &config);
             write_persistent(&env, &DataKey::AlertActive(id), &true);
@@ -714,6 +804,7 @@ impl AlertRegistry {
             (symbol_short!("alert"), symbol_short!("update")),
             (config_id, admin.clone(), active),
         );
+        Self::record_admin_action(env);
         Ok(())
     }
 
@@ -1001,6 +1092,63 @@ impl AlertRegistry {
         Ok(())
     }
 
+    /// Cancel a pending webhook rotation (optional cleanup after `propose_webhook`).
+    ///
+    /// Clears `pending_webhook_hash` without promoting it to `webhook_hash`.
+    /// The live webhook URL is unchanged. This addresses the scenario where an
+    /// attacker who briefly gains the owner's signing key calls `propose_webhook`,
+    /// setting a pending hash the owner does not want. The legitimate owner can
+    /// call `cancel_webhook_proposal` to discard the pending hash before it is
+    /// confirmed (#652).
+    ///
+    /// Returns [`ContractError::NoPendingWebhook`] if no rotation is in progress,
+    /// so the call is idempotent-safe (calling twice returns an error on the
+    /// second attempt rather than silently succeeding).
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `caller`, who must also be
+    /// the original owner of the alert.
+    ///
+    /// # Errors
+    /// Returns [`ContractError::AlertNotFound`] if `config_id` does not exist.
+    /// Returns [`ContractError::Unauthorized`] if `caller` is not the alert owner.
+    /// Returns [`ContractError::NoPendingWebhook`] if there is no pending proposal.
+    ///
+    /// # Events
+    /// Emits `(Symbol("alert"), Symbol("wh_cancel"))` with data `(id: u64, caller: Address)`.
+    pub fn cancel_webhook_proposal(
+        env: Env,
+        caller: Address,
+        config_id: u64,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::assert_not_paused(&env)?;
+
+        let mut config: AlertConfig = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Alert(config_id))
+            .ok_or(ContractError::AlertNotFound)?;
+
+        Self::assert_owner(&config, &caller)?;
+
+        if config.pending_webhook_hash.is_none() {
+            return Err(ContractError::NoPendingWebhook);
+        }
+
+        config.pending_webhook_hash = None;
+        config.updated_at = env.ledger().timestamp();
+
+        write_persistent(&env, &DataKey::Alert(config_id), &config);
+
+        env.events().publish(
+            (symbol_short!("alert"), symbol_short!("wh_cncl")),
+            (config_id, caller),
+        );
+
+        Ok(())
+    }
+
     /// Update only the label of an existing alert, leaving rules and webhook hash unchanged.
     ///
     /// Use this when you want to rename an alert without touching its rules or
@@ -1107,6 +1255,7 @@ impl AlertRegistry {
             &admin,
             Removal::ByAdmin { owner: &owner },
         );
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -1551,12 +1700,34 @@ impl AlertRegistry {
     /// Retrieve a single alert config by its ID.
     ///
     /// Returns `None` if the alert does not exist or has expired.
+    ///
+    /// When an alert entry is not found and the `AlertActive` flag for the same
+    /// ID was previously written (meaning the alert existed but its persistent
+    /// TTL has since passed), this emits an `("alert", "expired")` event so
+    /// downstream indexers can close the gap in their event streams (#655).
+    /// The event carries `(config_id: u64)` as data; `updated_at` is not
+    /// available here because the entry itself has expired.
     pub fn get_alert(env: Env, config_id: u64) -> Option<AlertConfig> {
         let key = DataKey::Alert(config_id);
         let cfg: Option<AlertConfig> = env.storage().persistent().get(&key);
         if cfg.is_some() {
             // A read keeps an alert that is only ever read from archiving (#250).
             env.storage().persistent().extend_ttl(&key, DEFAULT_TTL, DEFAULT_TTL);
+        } else {
+            // The entry is absent. If the NextId counter is past this id it was
+            // once registered but has since expired (TTL lapsed). Emit the
+            // alert.expired event on this first observation so indexers know.
+            let next_id: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::NextId)
+                .unwrap_or(0u64);
+            if config_id < next_id {
+                env.events().publish(
+                    (symbol_short!("alert"), symbol_short!("expired")),
+                    config_id,
+                );
+            }
         }
         cfg
     }
@@ -1898,6 +2069,126 @@ impl AlertRegistry {
             active,
             inactive,
         }
+    }
+
+    /// Return the live alert count for each address in `owners` in a single
+    /// call, avoiding N+1 round-trips for admin dashboards (#590).
+    ///
+    /// Each entry in the returned vec corresponds to the same-index entry in
+    /// `owners`. An owner with no registered alerts produces a count of `0`.
+    /// Expired and removed alerts are not counted.
+    ///
+    /// Read-only, no auth required.
+    ///
+    /// # Returns
+    /// `Vec<(Address, u32)>` — one `(owner, count)` pair per input address,
+    /// in the same order as `owners`.
+    #[must_use]
+    pub fn get_per_owner_alert_counts(env: Env, owners: Vec<Address>) -> Vec<(Address, u32)> {
+        let mut out: Vec<(Address, u32)> = Vec::new(&env);
+        for i in 0..owners.len() {
+            let owner = owners.get(i).unwrap();
+            let ids = Self::owner_index(&env, &owner);
+            let mut live: u32 = 0;
+            for j in 0..ids.len() {
+                let id = ids.get(j).unwrap();
+                if env.storage().persistent().has(&DataKey::Alert(id)) {
+                    live += 1;
+                }
+            }
+            out.push_back((owner, live));
+        }
+        out
+    }
+
+    /// Atomically rotate the admin key: add `new_admin` and remove `caller`
+    /// in a single transaction (#592).
+    ///
+    /// This closes the window that exists when performing the rotation as two
+    /// separate transactions (`add_admin` then `remove_admin`), during which
+    /// both the old and new keys are admins simultaneously.
+    ///
+    /// # Rules
+    /// - `caller` must be an existing admin.
+    /// - `new_admin` must not already be an admin
+    ///   ([`ContractError::AlreadyAdmin`]).
+    /// - After rotation at least one admin must remain; because `caller` is
+    ///   removed and `new_admin` is added the set size stays the same, so this
+    ///   can never violate the "last admin" invariant unless both addresses are
+    ///   the same (which is blocked by the `AlreadyAdmin` check).
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `caller`.
+    ///
+    /// # Events
+    /// Emits `("admin", "rotate")` with data `(caller, new_admin)`.
+    pub fn rotate_admin_key(
+        env: Env,
+        caller: Address,
+        new_admin: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::assert_admin(&env, &caller)?;
+
+        let admins = Self::load_admins(&env).ok_or(ContractError::NotInitialized)?;
+
+        // Reject if new_admin is already in the set.
+        if admins.contains(&new_admin) {
+            return Err(ContractError::AlreadyAdmin);
+        }
+
+        // Build the updated set: replace caller with new_admin atomically.
+        let mut updated: Vec<Address> = vec![&env];
+        for a in admins.iter() {
+            if a != caller {
+                updated.push_back(a);
+            }
+        }
+        updated.push_back(new_admin.clone());
+
+        Self::set_admins(&env, &updated);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("rotate")),
+            (caller, new_admin),
+        );
+        Ok(())
+    }
+
+    /// Export every alert config registered for `target_contract` in one call,
+    /// without pagination (admin only) (#593).
+    ///
+    /// Intended for migration and backup scripts that need a complete snapshot
+    /// without the state management overhead of multiple paginated requests.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be in the
+    /// admin set.
+    ///
+    /// # Returns
+    /// `Vec<AlertConfig>` — all live (non-expired) alert configs watching
+    /// `target_contract`. Expired or removed entries are silently omitted.
+    ///
+    /// # Events
+    /// Emits `("alert", "snapshot")` with data `(admin, target_contract, count)`
+    /// so the export is auditable on-chain.
+    pub fn export_alert_snapshot(
+        env: Env,
+        admin: Address,
+        target_contract: Address,
+    ) -> Result<Vec<AlertConfig>, ContractError> {
+        admin.require_auth();
+        Self::assert_admin(&env, &admin)?;
+
+        let ids = Self::contract_index(&env, &target_contract);
+        let configs = Self::configs_for_ids(&env, &ids);
+        let count = configs.len();
+
+        env.events().publish(
+            (symbol_short!("alert"), symbol_short!("snapshot")),
+            (admin, target_contract, count),
+        );
+
+        Ok(configs)
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────────

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `batch_register_alerts`, `pause_alert` / `unpause_alert` and
 //! `get_active_alerts_paginated` (#215, #216, #217).
 

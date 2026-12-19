@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `get_alert_ids_by_owner_paginated` (#413): pages address live IDs,
 //! the limit is capped at `MAX_BATCH_SIZE`, and removed alerts never appear.
 

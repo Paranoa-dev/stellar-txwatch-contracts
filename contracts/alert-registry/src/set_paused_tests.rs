@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #![cfg(test)]
 //! Tests for `set_paused` (#445): pausing blocks mutations, but the admin
 //! must always be able to unpause.

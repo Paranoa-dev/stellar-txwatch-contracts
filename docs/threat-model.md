@@ -139,169 +139,63 @@ This section covers threats specific to `WatcherRegistry`. Each threat lists the
 
 ---
 
-## Re-entrancy Safety: `AlertRegistry` → `WatcherRegistry` Cross-Contract Call
+## Webhook URL Confidentiality
 
-### Context
+Webhook URLs are stored on-chain only as SHA-256 hashes; the raw URL is never written to contract storage. This protects URLs from casual enumeration, but SHA-256 is a deterministic function. An attacker who can enumerate a finite set of candidate URLs (e.g. common SaaS webhook domains, known notification services, or URLs derived from an owner's public profile) can compute SHA-256 for each candidate and compare the result to the stored hash.
 
-`AlertRegistry` optionally calls `WatcherRegistry::is_watcher_authorized` from
-the gated read functions (`get_alerts_for_contract`, `get_alerts_by_owner`, and
-their paginated variants) when a watcher registry address has been configured via
-`set_watcher_registry`. This is the only cross-contract call in the system.
+### Attack surface
 
-### Why the call is safe
+**Pre-image enumeration**: An attacker submits a list of guessed webhook URLs, hashes each one with SHA-256, and checks the resulting digests against the `webhook_hash` fields visible in on-chain state. If a URL appears in the candidate list, the attacker learns the owner's exact webhook endpoint. This reveals the owner's notification infrastructure and may allow targeted suppression or spoofing of alerts.
 
-`is_watcher_authorized` is a **pure read**. Its Rust signature is:
+**Who is at risk**: Owners whose webhook endpoints are predictable — for example, standard Slack, Discord, or PagerDuty URL patterns, or endpoints hosted on shared SaaS domains with enumerable path components.
 
-```rust
-pub fn is_watcher_authorized(env: Env, watcher: Address) -> bool
-```
+### Mitigations
 
-It reads `DataKey::Watchers` from `WatcherRegistry`'s own instance storage and
-returns a `bool`. It writes nothing — it does not call `env.storage().set()`,
-does not emit events, and does not invoke any other contract. Because the
-function carries no `mut` state and touches only `WatcherRegistry` storage, it
-cannot observe or alter any `AlertRegistry` state mid-flight.
+1. **Secret nonce suffix (recommended)**: Owners should append a high-entropy secret nonce to the webhook URL before hashing. For example, hash `https://example.com/hooks/alerts?token=<32-byte-random-hex>` rather than the bare URL. Because the nonce is never stored anywhere but the owner's own system, an attacker who does not know the nonce cannot construct the pre-image even if they know the base URL.
 
-Soroban's execution model reinforces this. Within a single transaction all
-contract invocations run sequentially inside the same host-function call stack.
-There is no async scheduling, no interrupt mechanism, and no way for an in-flight
-call to yield and re-enter the calling contract before it returns. The call from
-`AlertRegistry` to `WatcherRegistry::is_watcher_authorized` completes fully and
-returns a `bool` before `AlertRegistry` resumes. At no point is `AlertRegistry`
-state observable by `WatcherRegistry`.
+2. **Non-guessable paths**: Use webhook endpoints with long, random path components (UUID-style tokens) that are not derivable from public information.
 
-### What would need to change for re-entrancy to become a risk
+3. **Off-chain URL confidentiality**: Treat webhook URLs as secrets with the same care as API keys. Do not embed them in public source code, logs, or documentation.
 
-Re-entrancy could become a concern if any of the following were introduced:
+The contract intentionally does not enforce nonce use: it cannot distinguish a bare URL hash from a salted one. The responsibility for pre-image resistance sits with the alert owner.
 
-1. **`is_watcher_authorized` calls back into `AlertRegistry`.** If the function
-   were changed to invoke `AlertRegistry` (e.g. to validate gating logic), it
-   would re-enter while the caller is mid-execution. The fix is the same: ensure
-   the cross-called function never writes to or reads from the calling contract.
+### Residual risk
 
-2. **A mutating entrypoint in `AlertRegistry` calls `WatcherRegistry`.** If a
-   write path (e.g. `register_alert`) were to call an external contract *before*
-   committing its own state changes, an adversarial callee could observe
-   inconsistent intermediate state. The existing read-path usage avoids this
-   pattern entirely; any future cross-contract call in a mutation path must
-   follow a checks-effects-interactions ordering.
-
-3. **`WatcherRegistry` is replaced with a malicious or unconstrained contract.**
-   If the address stored in `DataKey::WatcherRegistry` is changed to a contract
-   that calls back into `AlertRegistry`, it could cause re-entrancy. This risk is
-   mitigated by the admin-only `set_watcher_registry` guard: only an authorized
-   admin can point `AlertRegistry` at a different registry contract.
-
-4. **The Soroban host adds async or callback primitives.** The current safety
-   argument depends on the sequential, single-threaded execution model. A
-   protocol change that allowed cooperative multitasking within a transaction
-   would invalidate the argument and require a re-entrancy guard (e.g. a boolean
-   lock in instance storage).
-
-### Mitigations already in place
-
-| Mitigation | Details |
-|---|---|
-| Read-only cross-contract call | `is_watcher_authorized` performs no writes and returns a `bool`. |
-| Soroban atomic execution model | All contract calls in a transaction are sequential; no callback or yield mechanism exists. |
-| Admin-only registry configuration | The `WatcherRegistry` address can only be changed by an authorized admin, preventing substitution with a malicious contract. |
-| Call site limited to read entrypoints | The cross-contract call is only made from non-mutating query functions; no write path invokes an external contract. |
+An owner who hashes a bare, predictable URL gains only weak confidentiality. The hash does not prevent URL enumeration from a small or structured guess space. Owners of high-value monitoring setups should use the nonce pattern described above.
 
 ---
 
-## Entrypoint Authorization Checklist
+## Admin Activity Audit Trail
 
-The following table audits every public entrypoint in both contracts. Each row
-confirms whether `require_auth()` is called and whether the appropriate role
-guard (`assert_admin` or `assert_owner`) is also applied.
+Admin actions (initialization, admin set changes, limit changes, pause/unpause, watcher registry configuration, alert pause/unpause, and admin-initiated alert removal) each record the current ledger timestamp in instance storage under the `LastAdminAction` key.
 
-A missing role guard after `require_auth()` would allow any authenticated user
-(one who signed the transaction with their own key) to exercise a privileged
-operation. This checklist verifies that no such gap exists.
+The public read entrypoint `get_last_admin_action_timestamp` returns this timestamp (or `None` if no admin action has occurred). This provides a lightweight on-chain signal for operators who want to verify that admin activity is or is not occurring without deploying a full event indexer.
 
-### `WatcherRegistry` entrypoints
+This is a supplement to, not a replacement for, event-based audit trails. Each admin action still emits a typed event; `get_last_admin_action_timestamp` only tells you *when* the most recent action occurred, not *what* it was or *who* performed it.
 
-| Entrypoint | `require_auth()` | Role guard | Guard type | Notes |
-|---|---|---|---|---|
-| `initialize` | ✅ `admin.require_auth()` | N/A | — | First call only; no admins exist yet to check against. The signer bootstraps the admin set. |
-| `add_admin` | ✅ `caller.require_auth()` | ✅ `guards::assert_admin` | Admin | |
-| `remove_admin` | ✅ `caller.require_auth()` | ✅ `guards::assert_admin` | Admin | Also enforces `LastAdmin` guard. |
-| `transfer_admin` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | Replaces entire admin set; only valid when exactly one admin exists. |
-| `register_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | Delegates to `register_watcher_inner`. |
-| `register_watcher_with_label` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | Delegates to `register_watcher_inner`. |
-| `remove_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
-| `batch_remove_watchers` | ✅ `admin.require_auth()` | ✅ `assert_admin` (inline) | Admin | |
-| `replace_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
-| `batch_register_watchers` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
-| `renew_watcher` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
-| `clear_all_watchers` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
-| `set_paused` | ✅ `admin.require_auth()` | ✅ `guards::assert_admin` | Admin | |
-| `is_paused` | None | None | — | Read-only; no auth required by design. |
-| `is_watcher_authorized` | None | None | — | Read-only query; no auth required by design. |
-| `is_watcher_authorized_at` | None | None | — | Read-only query; no auth required by design. |
-| `is_authorized` | None | None | — | Alias for `is_watcher_authorized`; read-only. |
-| `get_watchers` | None | None | — | Read-only; deprecated alias. |
-| `get_watcher_registered_at` | None | None | — | Read-only query; no auth required. |
-| `get_admins` | None | None | — | Read-only query; no auth required. |
-| `get_admin` | None | None | — | Read-only; returns first admin for backward compatibility. |
-| `is_initialized` | None | None | — | Read-only query; no auth required. |
-| `is_admin` | None | None | — | Read-only query; no auth required. |
-| `get_watcher_count` | None | None | — | Read-only query; no auth required. |
+---
 
-**Result:** Every mutating `WatcherRegistry` entrypoint calls both `require_auth()` and
-`assert_admin`. All read-only entrypoints correctly require neither. No gap found.
+## AlertRegistry Attack Scenarios (continued)
 
-### `AlertRegistry` entrypoints
+### A7. Attacker uses `propose_webhook` to set a hostile pending hash
 
-| Entrypoint | `require_auth()` | Role guard | Guard type | Notes |
-|---|---|---|---|---|
-| `initialize` | None | N/A | — | No auth: bootstrap call writes the first admin set. No prior admin to check. |
-| `transfer_admin` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | |
-| `add_admin` | ✅ `caller.require_auth()` | ✅ `assert_admin` | Admin | |
-| `remove_admin` | ✅ `caller.require_auth()` | ✅ `assert_admin` | Admin | Also enforces `LastAdmin` guard. |
-| `set_per_owner_alert_limit` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | |
-| `set_paused` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | Intentionally skips `assert_not_paused` so the contract can be unpaused. |
-| `set_watcher_registry` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | |
-| `register_alert` | ✅ `owner.require_auth()` | ✅ `assert_not_paused` | Owner | No explicit role check needed: any authenticated address may register their own alerts. |
-| `batch_register_alerts` | ✅ `caller.require_auth()` | ✅ `assert_not_paused` | Owner | Same as above for each alert in the batch. |
-| `pause_alert` | ✅ (via `set_alert_active_by_admin`) | ✅ `assert_admin` | Admin | Only admins may force-pause any alert. |
-| `unpause_alert` | ✅ (via `set_alert_active_by_admin`) | ✅ `assert_admin` | Admin | Only admins may force-unpause any alert. |
-| `update_alert` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `set_alert_active` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `update_webhook` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `propose_webhook` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `confirm_webhook` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `update_label` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `remove_alert` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `remove_alert_by_admin` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | Bypasses owner check by design. |
-| `set_delegate` | ✅ `caller.require_auth()` | ✅ `assert_owner` | Owner | Verifies `caller == config.owner`. |
-| `renew_alert_ttl` | ✅ `caller.require_auth()` | ✅ owner-or-delegate check | Owner / Delegate | Verifies `caller == config.owner` or `caller == delegate`. |
-| `bump_alert` | None | None | — | Intentionally auth-free; any address may extend an alert's TTL (keeper use case). No state mutation beyond TTL extension. |
-| `bulk_renew_ttl` | None | None | — | Same as `bump_alert`; auth-free keeper operation. |
-| `validate_alert_input` | None | None | — | Dry-run only; writes no state; auth-free by design. |
-| `get_alerts_for_contract` | None | ✅ `assert_watcher_if_configured` | Watcher | Requires watcher registration when a registry is configured; no key-signing auth needed for reads. |
-| `get_alert_ids_for_contract` | None | ✅ `assert_watcher_if_configured` | Watcher | Same as above. |
-| `get_alert_count_for_contract` | None | None | — | Ungated count; reveals only a number, not configs. |
-| `get_alert_ids_by_owner` | None | ✅ `assert_watcher_if_configured` | Watcher | Gated when registry is configured. |
-| `get_alert_ids_by_owner_paginated` | None | None | — | Ungated pagination helper. |
-| `get_alerts_by_owner` | None | ✅ `assert_watcher_if_configured` | Watcher | Gated when registry is configured. |
-| `get_alerts_by_owner_paginated` | None | ✅ `assert_watcher_if_configured` | Watcher | Gated when registry is configured. |
-| `get_alert` | None | None | — | Ungated single-alert read. |
-| `get_alert_active` | None | None | — | Ungated flag read. |
-| `get_alert_count` | None | None | — | Ungated global counter read. |
-| `get_alert_summary` | None | None | — | Ungated summary read. |
-| `get_per_owner_alert_limit` | None | None | — | Ungated config read. |
-| `is_paused` | None | None | — | Ungated flag read. |
-| `get_watcher_registry` | None | None | — | Ungated config read. |
-| `get_admin` | None | None | — | Ungated backward-compat read. |
-| `get_admins` | None | None | — | Ungated admin-set read. |
-| `get_delegate` | None | None | — | Ungated read. |
-| `get_modified_since` | None | None | — | Ungated read. |
-| `bump_next_id` | ✅ `admin.require_auth()` | ✅ `assert_admin` | Admin | Reserved for migration use. |
+**Vector:** An attacker who briefly controls the owner's signing key calls `propose_webhook` to stage a new webhook hash. They cannot call `confirm_webhook` once the owner recovers their key (since `confirm_webhook` also requires owner auth), but the pending hash remains stored and may confuse the owner or off-chain tooling that reads `pending_webhook_hash`.
 
-**Result:** Every `AlertRegistry` entrypoint that mutates state or returns sensitive
-watcher-gated data applies the appropriate guard. Auth-free entrypoints are either
-read-only, TTL-extension-only (keeper pattern), or dry-run helpers. No gap found.
+**Outcome:** The live `webhook_hash` is not changed. Only `pending_webhook_hash` is set, which is never used by watchers unless the owner later calls `confirm_webhook`. The impact is confusion and a stale pending entry, not webhook takeover.
+
+**Mitigation:** The `cancel_webhook_proposal` entrypoint allows the legitimate owner to clear `pending_webhook_hash` without promoting it. Owners who detect unexpected `wh_prop` events should call `cancel_webhook_proposal` immediately. Event monitoring on `wh_prop` is recommended for alert owners with high-value configurations.
+
+**Residual risk:** Low for the live webhook (unchanged). Medium for operational confusion if the owner does not monitor `wh_prop` events. Mitigated by `cancel_webhook_proposal`.
+
+### A8. Admin sets per-owner limit below the minimum floor
+
+**Vector:** An admin calls `set_per_owner_alert_limit` with a very small non-zero value (e.g. `1`), effectively blocking most owners from registering meaningful alert sets.
+
+**Outcome:** With the `MIN_LIMIT_FLOOR` constant enforced, any non-zero limit below `1_000` is rejected with `ContractError::LimitTooLow`. The sentinel value `0` (no cap) is always accepted. This prevents both accidental misconfiguration and a compromised admin from using the limit as a denial-of-service tool.
+
+**Mitigation:** `MIN_LIMIT_FLOOR = 1_000` is enforced at the contract level (#650). Operational procedures should require a second admin to review limit changes.
+
+**Residual risk:** Low. The floor prevents the most severe misconfiguration. A compromised admin can still set the limit to `1_000`, which may still be low for some use cases, but cannot set it lower without admin key rotation procedures being invoked.
 
 ---
 
@@ -315,10 +209,12 @@ read-only, TTL-extension-only (keeper pattern), or dry-run helpers. No gap found
 | Only owner can mutate their own alerts | ✅ |
 | Per-owner alert cap enforced | ✅ |
 | Alert ID overflow prevented (checked arithmetic) | ✅ |
-| Re-entrancy safety (cross-contract read) | ✅ (read-only call + Soroban atomic model) |
-| All mutating entrypoints require auth + role guard | ✅ (see checklist above) |
+| Per-owner limit floor (`MIN_LIMIT_FLOOR = 1_000`) enforced | ✅ |
+| Admin activity timestamp readable on-chain | ✅ |
+| Pending webhook proposal cancellable by owner | ✅ |
 | Admin key compromise protection | ❌ |
 | Off-chain watcher behavior enforcement | ❌ |
 | Multi-sig / time-lock on admin actions | ❌ |
 | Semantic validity of alert rules | ❌ |
 | Off-chain cache freshness | ❌ |
+| Webhook URL pre-image resistance (nonce use) | ❌ (owner responsibility) |

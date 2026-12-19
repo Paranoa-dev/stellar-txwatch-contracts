@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Mutating functions reject calls without auth (#266).
 //!
 //! These tests do not call `mock_all_auths`, so every `require_auth` is real. If one of those
