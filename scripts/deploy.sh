@@ -69,6 +69,12 @@ echo "==> Network: $NETWORK"
 log_json "deploy.start" "" ""
 
 echo "==> Checking Stellar CLI..."
+# Pin stellar-cli to avoid silent breakage on upstream releases (#632).
+# Update this version intentionally; do not remove the pin.
+STELLAR_CLI_VERSION="21.6.0"
+if ! stellar --version 2>/dev/null | grep -q "$STELLAR_CLI_VERSION"; then
+  cargo install --locked stellar-cli@"$STELLAR_CLI_VERSION"
+fi
 stellar --version
 
 if [[ "$NETWORK" == "testnet" ]]; then
