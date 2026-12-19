@@ -559,6 +559,50 @@ impl WatcherRegistry {
         Ok(())
     }
 
+    /// Bulk-renew all registered watchers by setting a shared expiry timestamp (#598).
+    ///
+    /// Iterates every currently registered watcher and sets their expiry to
+    /// `new_expiry`. Pass `None` to make all authorizations permanent again.
+    ///
+    /// Returns the number of watchers whose expiry was updated.  When no
+    /// watchers are registered the call is a no-op and returns `0`.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `admin`, who must be an
+    /// existing admin.
+    ///
+    /// # Events
+    /// Emits `("watcher", "renew")` with data `(watcher: Address, new_expiry:
+    /// Option<u64>)` for every watcher updated — identical to the event emitted
+    /// by [`renew_watcher`].
+    pub fn renew_all_watchers(
+        env: Env,
+        admin: Address,
+        new_expiry: Option<u64>,
+    ) -> Result<u32, ContractError> {
+        admin.require_auth();
+        guards::assert_admin(&env, &admin)?;
+        guards::assert_not_paused(&env)?;
+
+        let watchers = storage::load_watchers(&env);
+        let count = watchers.len();
+
+        for i in 0..count {
+            let w = watchers.get(i).unwrap();
+            storage::set_expiry(&env, &w, new_expiry);
+            env.events().publish(
+                (symbol_short!("watcher"), symbol_short!("renew")),
+                (w, new_expiry),
+            );
+        }
+
+        if count > 0 {
+            storage::extend_instance_ttl(&env);
+        }
+
+        Ok(count)
+    }
+
     /// Pause or unpause the registry (circuit breaker). Any admin may call this.
     ///
     /// While paused, all mutating entrypoints except this one return
@@ -815,6 +859,18 @@ mod watcher_tests;
 
 #[cfg(test)]
 mod batch_remove_tests;
+
+#[cfg(test)]
+mod replace_watcher_tests;
+
+#[cfg(test)]
+mod batch_remove_unregistered_tests;
+
+#[cfg(test)]
+mod register_watcher_idempotent_tests;
+
+#[cfg(test)]
+mod renew_all_watchers_tests;
 
 #[cfg(test)]
 mod tests {
