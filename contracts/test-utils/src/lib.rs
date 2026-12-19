@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared test helpers for alert-registry and watcher-registry
 //! integration tests.
 //!

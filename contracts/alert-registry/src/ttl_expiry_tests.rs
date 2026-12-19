@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Expiry behaviour once an alert's TTL has run out (#264).
 //!
 //! The test advances the ledger past `DEFAULT_TTL` without any write or bump. An alert whose

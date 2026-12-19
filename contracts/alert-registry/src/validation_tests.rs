@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Unit tests covering the validations added by issues #206, #207, #208, and #209.
 //!
 //! - #206: empty `rules` vec is rejected with `EmptyRules`.

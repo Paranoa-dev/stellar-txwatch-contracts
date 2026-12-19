@@ -1,9 +1,5 @@
-﻿//! Storage helpers for the alert registry.
-//!
-//! All reads and writes to persistent and instance storage go through these
-//! functions so that key layout and TTL policy live in one place.
-
-use soroban_sdk::{symbol_short, vec, Address, Env, Vec};
+// SPDX-License-Identifier: Apache-2.0
+﻿use soroban_sdk::{symbol_short, vec, Address, Env, Vec};
 
 use crate::types::{AlertConfig, ContractError, DataKey};
 use crate::DEFAULT_TTL;
