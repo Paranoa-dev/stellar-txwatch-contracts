@@ -75,6 +75,25 @@ pub enum DataKey {
     WatcherInfoRec(Address),
 }
 
+// ── Data types ────────────────────────────────────────────────────────────────
+
+/// Registry-wide statistics returned by [`WatcherRegistry::get_watcher_registry_stats`] (#656).
+///
+/// A single call that provides total, active, expired, and permanent watcher
+/// counts so operators avoid multiple round-trips.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatcherStats {
+    /// Total number of registered watcher addresses.
+    pub total: u32,
+    /// Watchers with no expiry, or whose expiry timestamp has not yet passed.
+    pub active: u32,
+    /// Watchers whose `expires_at` timestamp is strictly in the past.
+    pub expired: u32,
+    /// Watchers with no expiry set at all (a subset of `active`).
+    pub permanent: u32,
+}
+
 // ── Contract ─────────────────────────────────────────────────────────────────
 
 /// On-chain registry for authorized watcher nodes.

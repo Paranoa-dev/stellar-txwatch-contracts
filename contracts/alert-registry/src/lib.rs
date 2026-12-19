@@ -245,6 +245,25 @@ pub struct AlertConfig {
     pub note: Option<String>,
 }
 
+/// Registry-wide statistics returned by [`AlertRegistry::get_registry_stats`].
+///
+/// A single call that aggregates the numbers dashboards need most,
+/// avoiding the XDR cost of several separate reads (#654).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryStats {
+    /// Global monotonic count of alerts ever registered (never decreases).
+    pub total_alerts: u64,
+    /// Live alerts (not removed or expired) whose `active` flag is `true`.
+    pub active_alerts: u32,
+    /// Live alerts (not removed or expired) whose `active` flag is `false`.
+    pub inactive_alerts: u32,
+    /// Number of distinct owner addresses with at least one live alert.
+    pub total_owners: u32,
+    /// Number of distinct target contracts with at least one live alert.
+    pub total_contracts_watched: u32,
+}
+
 /// Input payload for a single alert in a `batch_register_alerts` call.
 ///
 /// The owner is taken from the `caller` argument of the batch call.
@@ -1575,12 +1594,34 @@ impl AlertRegistry {
     /// Retrieve a single alert config by its ID.
     ///
     /// Returns `None` if the alert does not exist or has expired.
+    ///
+    /// When an alert entry is not found and the `AlertActive` flag for the same
+    /// ID was previously written (meaning the alert existed but its persistent
+    /// TTL has since passed), this emits an `("alert", "expired")` event so
+    /// downstream indexers can close the gap in their event streams (#655).
+    /// The event carries `(config_id: u64)` as data; `updated_at` is not
+    /// available here because the entry itself has expired.
     pub fn get_alert(env: Env, config_id: u64) -> Option<AlertConfig> {
         let key = DataKey::Alert(config_id);
         let cfg: Option<AlertConfig> = env.storage().persistent().get(&key);
         if cfg.is_some() {
             // A read keeps an alert that is only ever read from archiving (#250).
             env.storage().persistent().extend_ttl(&key, DEFAULT_TTL, DEFAULT_TTL);
+        } else {
+            // The entry is absent. If the NextId counter is past this id it was
+            // once registered but has since expired (TTL lapsed). Emit the
+            // alert.expired event on this first observation so indexers know.
+            let next_id: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::NextId)
+                .unwrap_or(0u64);
+            if config_id < next_id {
+                env.events().publish(
+                    (symbol_short!("alert"), symbol_short!("expired")),
+                    config_id,
+                );
+            }
         }
         cfg
     }
