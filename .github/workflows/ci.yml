@@ -102,3 +102,14 @@ jobs:
 
       - name: Cargo audit
         run: cargo audit --deny warnings
+
+      # Issue #638 — Catch accidental breaking API changes in public contract
+      # entrypoints and types that downstream TypeScript bindings depend on.
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --locked
+
+      - name: Semver check (alert-registry)
+        run: cargo semver-checks check-release -p alert-registry
+
+      - name: Semver check (watcher-registry)
+        run: cargo semver-checks check-release -p watcher-registry

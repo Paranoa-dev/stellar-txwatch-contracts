@@ -1,4 +1,4 @@
-.PHONY: help build test lint fmt fmt-check check doc deploy-testnet bindings clean verify
+.PHONY: help build test lint fmt fmt-check check doc deploy-testnet bindings abis clean verify
 
 # Print available targets with descriptions.
 help:
@@ -12,6 +12,7 @@ help:
 	@echo "  doc            Build and open documentation (cargo doc --no-deps --open)"
 	@echo "  deploy-testnet Deploy the contract to testnet (scripts/deploy.sh)"
 	@echo "  bindings       Generate TypeScript bindings for WatcherRegistry"
+	@echo "  abis           Generate CONTRACT_ABI.json files for both contracts (requires stellar CLI)"
 	@echo "  clean          Remove build artifacts (cargo clean)"
 	@echo "  verify         Run verification against testnet (scripts/verify.sh --network testnet)"
 
@@ -64,6 +65,18 @@ bindings: build
 clean:
 	cargo clean
 	rm -rf bindings/watcher-registry/dist bindings/watcher-registry/node_modules
+
+# Generate CONTRACT_ABI.json files for both contracts.
+# Requires: stellar CLI on PATH and a prior `make build`.
+abis: build
+	mkdir -p abis
+	stellar contract inspect \
+		--wasm target/wasm32-unknown-unknown/release/alert_registry.wasm \
+		--output json > abis/alert-registry.CONTRACT_ABI.json
+	stellar contract inspect \
+		--wasm target/wasm32-unknown-unknown/release/watcher_registry.wasm \
+		--output json > abis/watcher-registry.CONTRACT_ABI.json
+	@echo "ABI files written to abis/"
 
 # Run verification against testnet.
 verify:
