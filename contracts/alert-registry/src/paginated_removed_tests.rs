@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `get_alerts_by_owner_paginated` after removals (#486).
 //!
 //! Removing an alert also removes its ID from the owner index, so `offset` and `limit` address

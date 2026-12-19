@@ -11,6 +11,8 @@
 
 # Generated TypeScript/Rust bindings
 /bindings/                     @Tx-wat/sdk-maintainers
+/bindings/                     @Tx-wat/sdk-reviewers
 
 # Documentation
 /docs/                         @Tx-wat/contributors
+/docs/                         @Tx-wat/docs-reviewers

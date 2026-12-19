@@ -14,6 +14,16 @@ updates:
           - "soroban-sdk"
           - "soroban-sdk-*"
           - "soroban-*"
+      stellar-cli:
+        patterns:
+          - "stellar-cli"
+          - "stellar-xdr"
+      # cargo-audit: tracked so dependabot bumps it when new advisories warrant
+      # a tool version upgrade (#630).
+      cargo-audit:
+        patterns:
+          - "cargo-audit"
+          - "rustsec"
 
   - package-ecosystem: "npm"
     directory: "/bindings/alert-registry"

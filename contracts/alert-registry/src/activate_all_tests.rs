@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `activate_all_alerts` mirrors `deactivate_all_alerts` (#418).
 
 #![cfg(test)]
