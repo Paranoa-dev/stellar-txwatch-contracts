@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `get_alert_summary` (#419).
 //!
 //! `total` must equal the global monotonic counter; `active` and `inactive`

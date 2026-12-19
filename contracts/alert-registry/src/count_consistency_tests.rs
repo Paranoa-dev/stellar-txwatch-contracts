@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `get_alert_count` and `get_active_alert_count` stay consistent across removals (#272).
 
 #![cfg(test)]

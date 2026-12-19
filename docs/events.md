@@ -410,6 +410,10 @@ Emitted when the admin changes the watcher registry address used for read gating
 
 ## WatcherRegistry
 
+The full entrypoint/error/event reference lives in
+[`watcher-registry.md`](./watcher-registry.md#events); this section keeps the
+per-event indexing details.
+
 ### `watcher.register`
 
 Emitted when a new watcher address is authorised.
@@ -420,20 +424,7 @@ Emitted when a new watcher address is authorised.
 | Topic 1 | `Symbol("register")` |
 | Data | `(watcher: Address)` |
 
-**Triggering entrypoint:** `register_watcher`, `register_watcher_with_label`, `batch_register_watchers`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["watcher", "register"],
-  "data": {
-    "watcher": "GBXXX...ADDR"
-  }
-}
-```
+**Status:** ✅ implemented (`register_watcher`, `batch_register_watchers`)
 
 ---
 
@@ -447,20 +438,7 @@ Emitted when a watcher address is de-authorised.
 | Topic 1 | `Symbol("remove")` |
 | Data | `(watcher: Address)` |
 
-**Triggering entrypoint:** `remove_watcher`, `batch_remove_watchers`, `clear_all_watchers`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["watcher", "remove"],
-  "data": {
-    "watcher": "GBXXX...ADDR"
-  }
-}
-```
+**Status:** ✅ implemented (`remove_watcher`, `batch_remove_watchers`, `replace_watcher`, `clear_all_watchers`)
 
 > Dependent systems (e.g. `AlertRegistry` watcher-gating, off-chain trust
 > stores) **must** subscribe to this event to revoke trust immediately when a
@@ -472,8 +450,7 @@ Emitted when a watcher address is de-authorised.
 
 ### `watcher.replace`
 
-Emitted when a watcher is atomically replaced via `replace_watcher` (key rotation).
-A `watcher.remove` event for `old_watcher` is also emitted in the same transaction.
+Emitted when a watcher address is rotated for a new one in a single transaction.
 
 | Field | Value |
 |---|---|
@@ -481,27 +458,13 @@ A `watcher.remove` event for `old_watcher` is also emitted in the same transacti
 | Topic 1 | `Symbol("replace")` |
 | Data | `(old_watcher: Address, new_watcher: Address)` |
 
-**Triggering entrypoint:** `replace_watcher`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["watcher", "replace"],
-  "data": {
-    "old_watcher": "GBOLD...ADDR",
-    "new_watcher": "GBNEW...ADDR"
-  }
-}
-```
+**Status:** ✅ implemented (`replace_watcher`)
 
 ---
 
 ### `watcher.renew`
 
-Emitted when a registered watcher's expiry timestamp is updated via `renew_watcher`.
+Emitted when a watcher's expiry is set or cleared.
 
 | Field | Value |
 |---|---|
@@ -509,29 +472,13 @@ Emitted when a registered watcher's expiry timestamp is updated via `renew_watch
 | Topic 1 | `Symbol("renew")` |
 | Data | `(watcher: Address, new_expiry: Option<u64>)` |
 
-**Triggering entrypoint:** `renew_watcher`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["watcher", "renew"],
-  "data": {
-    "watcher": "GBXXX...ADDR",
-    "new_expiry": 1735689600
-  }
-}
-```
-
-> `new_expiry` is `null` when the watcher's expiry is cleared (authorization made permanent again).
+**Status:** ✅ implemented (`renew_watcher`)
 
 ---
 
 ### `watcher.capacity`
 
-Emitted when a registration pushes the watcher count above 80 % of `MAX_WATCHERS` (100).
+Emitted on registration once the watcher set reaches 80% of `MAX_WATCHERS`.
 
 | Field | Value |
 |---|---|
@@ -539,21 +486,7 @@ Emitted when a registration pushes the watcher count above 80 % of `MAX_WATCHERS
 | Topic 1 | `Symbol("capacity")` |
 | Data | `(count: u32, max: u32)` |
 
-**Triggering entrypoint:** `register_watcher`, `register_watcher_with_label`, `batch_register_watchers`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["watcher", "capacity"],
-  "data": {
-    "count": 82,
-    "max": 100
-  }
-}
-```
+**Status:** ✅ implemented (`register_watcher`, `batch_register_watchers`)
 
 ---
 
@@ -567,94 +500,22 @@ Emitted when the watcher registry admin is first initialised.
 | Topic 1 | `Symbol("init")` |
 | Data | `(admin: Address)` |
 
-**Triggering entrypoint:** `initialize`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["admin", "init"],
-  "data": {
-    "admin": "GBXXX...ADDR"
-  }
-}
-```
+**Status:** ✅ implemented (`initialize`)
 
 ---
 
-### `admin.add`
+### `admin.add` / `admin.remove`
 
-Emitted when a new address is added to the admin set.
+Emitted when the multi-admin set changes.
 
 | Field | Value |
 |---|---|
 | Topic 0 | `Symbol("admin")` |
-| Topic 1 | `Symbol("add")` |
-| Data | `(caller: Address, new_admin: Address)` |
+| Topic 1 | `Symbol("add")` / `Symbol("remove")` |
+| Data | `(caller: Address, target: Address)` |
 
-**Triggering entrypoint:** `add_admin`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["admin", "add"],
-  "data": {
-    "caller": "GBCALLER...ADDR",
-    "new_admin": "GBNEW...ADDR"
-  }
-}
-```
-
----
-
-### `admin.remove`
-
-Emitted when an address is removed from the admin set.
-
-| Field | Value |
-|---|---|
-| Topic 0 | `Symbol("admin")` |
-| Topic 1 | `Symbol("remove")` |
-| Data | `(caller: Address, target_admin: Address)` |
-
-**Triggering entrypoint:** `remove_admin`
-
-**Status:** ✅ implemented
-
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["admin", "remove"],
-  "data": {
-    "caller": "GBCALLER...ADDR",
-    "target_admin": "GBTARGET...ADDR"
-  }
-}
-```
-
-> When an admin removes themselves, an additional `("admin", "self_remove")` event is emitted with data `caller: Address`.
-
----
-
-### `admin.self_remove`
-
-Emitted in addition to `admin.remove` when an admin removes their own address from the set.
-
-| Field | Value |
-|---|---|
-| Topic 0 | `Symbol("admin")` |
-| Topic 1 | `Symbol("self_remove")` |
-| Data | `(caller: Address)` |
-
-**Triggering entrypoint:** `remove_admin` (when `caller == target_admin`)
-
-**Status:** ✅ implemented
+**Status:** ✅ implemented (`add_admin`, `remove_admin`). A successful self-removal
+additionally emits `("admin", "self_remove")` with data `(caller: Address)`.
 
 ---
 
@@ -668,21 +529,21 @@ Emitted when the entire admin set is replaced with a single new admin.
 | Topic 1 | `Symbol("transfer")` |
 | Data | `(old_admin: Address, new_admin: Address)` |
 
-**Triggering entrypoint:** `transfer_admin`
+**Status:** ✅ implemented (`transfer_admin`)
 
-**Status:** ✅ implemented
+---
 
-**Example JSON (off-chain indexer):**
-```json
-{
-  "type": "contract_event",
-  "topics": ["admin", "transfer"],
-  "data": {
-    "old_admin": "GBOLD...ADDR",
-    "new_admin": "GBNEW...ADDR"
-  }
-}
-```
+### `admin.pause` / `admin.unpause`
+
+Emitted when the circuit breaker toggles. Idempotent repeats emit nothing (#446).
+
+| Field | Value |
+|---|---|
+| Topic 0 | `Symbol("admin")` |
+| Topic 1 | `Symbol("pause")` / `Symbol("unpause")` |
+| Data | `(admin: Address)` |
+
+**Status:** ✅ implemented (`set_paused`)
 
 ---
 

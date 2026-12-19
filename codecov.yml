@@ -1,0 +1,14 @@
+coverage:
+  status:
+    patch:
+      default:
+        target: 80%
+    project:
+      alert-registry:
+        paths:
+          - contracts/alert-registry/
+        target: 90%
+      watcher-registry:
+        paths:
+          - contracts/watcher-registry/
+        target: 90%

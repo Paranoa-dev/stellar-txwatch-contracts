@@ -44,6 +44,10 @@ jobs:
           done < <(find . \( -name '*.rs' -o -name '*.ts' \) -not -path '*/target/*' -not -path '*/node_modules/*')
           exit $missing
 
+      # Issue #672 — enforce consistent formatting early so later steps are not wasted
+      - name: Format check
+        run: cargo fmt --all -- --check
+
       # Issue #474 — fast WASM type/compile check before the full release build
       - name: Check (WASM target)
         run: cargo check --target wasm32-unknown-unknown
@@ -83,6 +87,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      # Issue #637 — Enforce missing_docs at compile time (deny missing_docs is in lib.rs)
+      - name: Check missing docs (alert-registry)
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p alert-registry
+
+      - name: Check missing docs (watcher-registry)
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p watcher-registry
+
       # Issue #291 — Rustdoc link check
       - name: Docs
         run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
@@ -103,17 +114,13 @@ jobs:
       - name: Cargo audit
         run: cargo audit --deny warnings
 
-      # Issue #629 — Verify that bindings/alert-registry TypeScript still
-      # compiles after the WASM is rebuilt from the current contract source.
-      # This catches regressions where a contract change breaks the generated
-      # types before the bindings package is manually republished.
-      - name: Install Stellar CLI
-        run: |
-          curl -sSfL https://github.com/stellar/stellar-cli/releases/latest/download/stellar-cli-x86_64-unknown-linux-gnu.tar.gz \
-            | tar -xz -C /usr/local/bin stellar
+      # Issue #638 — Catch accidental breaking API changes in public contract
+      # entrypoints and types that downstream TypeScript bindings depend on.
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --locked
 
-      - name: Regenerate TypeScript bindings (alert-registry)
-        run: make bindings
+      - name: Semver check (alert-registry)
+        run: cargo semver-checks check-release -p alert-registry
 
-      - name: Type-check alert-registry bindings
-        run: cd bindings/alert-registry && npm ci && npx tsc --noEmit
+      - name: Semver check (watcher-registry)
+        run: cargo semver-checks check-release -p watcher-registry
