@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /// Shared guard helpers for the alert registry contract.
 //
 // This module centralises the authorization and limit checks used across

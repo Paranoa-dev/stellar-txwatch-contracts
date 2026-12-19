@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `get_alerts_modified_since` when the ID range has removed entries (#483).
 //!
 //! The scan starts at ID 0 and runs up to `NEXT_ID`. These tests check that results stay

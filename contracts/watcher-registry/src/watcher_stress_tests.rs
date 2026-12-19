@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Stress test for `WatcherRegistry` with a large admin set and many watchers (#270).
 //!
 //! The compiled registry defines no maximum sizes, so this test uses fixed counts (50 admins,

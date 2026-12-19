@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use alert_registry::{AlertRegistry, AlertRegistryClient, ContractError as AlertError};
 use soroban_sdk::{testutils::Address as _, vec, Address, Env, IntoVal, String};
 use watcher_registry::{WatcherRegistry, WatcherRegistryClient};

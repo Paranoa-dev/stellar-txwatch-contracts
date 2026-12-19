@@ -1,13 +1,13 @@
-# @tx-wat/watcher-registry
+# @tx-wat/watcher-registry-bindings
 
-[![npm version](https://img.shields.io/npm/v/@tx-wat/watcher-registry.svg)](https://www.npmjs.com/package/@tx-wat/watcher-registry)
+[![npm version](https://img.shields.io/npm/v/@tx-wat/watcher-registry-bindings.svg)](https://www.npmjs.com/package/@tx-wat/watcher-registry-bindings)
 
 TypeScript bindings for the WatcherRegistry Soroban smart contract.
 
 ## Install
 
 ```sh
-npm install @tx-wat/watcher-registry
+npm install @tx-wat/watcher-registry-bindings
 ```
 
 ## Testnet contract ID
@@ -25,7 +25,7 @@ wrapped in `try/catch` to surface the generated error types.
 ### 1. Initialize the registry
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -46,7 +46,7 @@ try {
 ### 2. Add / remove an admin
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -71,7 +71,7 @@ try {
 ### 3. Register and remove a watcher
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -96,7 +96,7 @@ try {
 ### 4. Check authorization (is_authorized)
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -116,7 +116,7 @@ try {
 ### 5. List all watchers (get_all_watchers)
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -135,7 +135,7 @@ try {
 ### 6. Get watcher count
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,

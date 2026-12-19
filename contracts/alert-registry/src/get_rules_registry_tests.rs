@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `get_supported_rules` (#427).
 //!
 //! The registry must expose the list of valid rule descriptors so clients do not

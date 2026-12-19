@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Asserts the topics of the events the compiled `AlertRegistry` emits (#267).
 //!
 //! If a topic is renamed, these tests fail, so off-chain indexers see the break in CI rather than

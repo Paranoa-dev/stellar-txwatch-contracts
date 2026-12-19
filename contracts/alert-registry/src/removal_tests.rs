@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for the shared alert removal path (#438).
 //!
 //! Owner-initiated and admin-initiated removals both go through

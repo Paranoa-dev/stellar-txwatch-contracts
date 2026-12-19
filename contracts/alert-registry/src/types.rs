@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use soroban_sdk::{contracttype, Address, String, Vec};
 
 /// Maximum number of items accepted by any batched entrypoint, including

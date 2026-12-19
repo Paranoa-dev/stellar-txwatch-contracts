@@ -65,28 +65,49 @@ bash scripts/deploy.sh
 
 3. Update `DEPLOYMENTS.md` with the printed contract addresses.
 
-## Changelog Updates
+## Changelog
 
-Every PR that changes contract behavior, adds a function, or fixes a bug must
-include a `CHANGELOG.md` update. Read-only changes (docs, tests, CI) are
-optional but encouraged.
+`CHANGELOG.md` follows the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format and
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-1. Add entries under the `[Unreleased]` section.
-2. Use one of the categories: **Added**, **Fixed**, **Changed**, **Deprecated**,
-   **Removed**, **Security**.
-3. Reference the issue number at the end of the entry, e.g. `(#123)`.
+### When an entry is required
 
-Example entry:
+An entry is **required** for any PR that:
+
+- changes contract behavior (new function, modified logic, bug fix),
+- adds or removes a public API (function, error variant, event),
+- breaks an existing caller (parameter change, return-type change), or
+- affects security.
+
+An entry is **optional** (but encouraged) for:
+
+- documentation-only changes,
+- test additions that don't reflect a behavior change, and
+- CI/tooling updates with no user-facing effect.
+
+### Format
+
+Add entries under the `[Unreleased]` section at the top of `CHANGELOG.md`.
+Use one of the standard Keep a Changelog categories:
+**Added**, **Changed**, **Deprecated**, **Removed**, **Fixed**, **Security**.
+Reference the issue number at the end of each entry.
 
 ```markdown
 ## [Unreleased]
 
 ### Added
-- `rule:burn` descriptor accepted by `validate_rules` (#123)
+- `AlertRegistry::get_alert_summary(owner)` returns `{ total, active, inactive }` (#123)
 
 ### Fixed
 - Reject unauthorized `set_admin` calls (#124)
+
+### Changed
+- **Breaking:** `propose_webhook` takes a trailing `note` argument (#125)
 ```
+
+Commit messages use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
+(`feat:`, `fix:`, `chore:`, etc.) but the CHANGELOG entry is the authoritative record — the
+commit message alone is not a substitute.
 
 ## Adding a New Function to an Existing Contract
 

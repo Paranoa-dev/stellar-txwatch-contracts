@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 ﻿use soroban_sdk::{symbol_short, vec, Address, Env, Vec};
 
 use crate::types::{AlertConfig, ContractError, DataKey};

@@ -8,7 +8,7 @@ help:
 	@echo "  lint           Run clippy with warnings as errors (cargo clippy --all-targets -- -D warnings)"
 	@echo "  fmt            Format all code (cargo fmt --all)"
 	@echo "  fmt-check      Check formatting without modifying files (cargo fmt --all -- --check)"
-	@echo "  check          Run fmt-check, clippy and tests in sequence (pre-PR check)"
+	@echo "  check          Fast cargo check for all targets + WASM (no codegen)"
 	@echo "  doc            Build and open documentation (cargo doc --no-deps --open)"
 	@echo "  deploy-testnet Deploy the contract to testnet (scripts/deploy.sh)"
 	@echo "  bindings       Generate TypeScript bindings for WatcherRegistry"
@@ -35,11 +35,10 @@ fmt:
 fmt-check:
 	cargo fmt --all -- --check
 
-# Run formatting check, clippy (warnings as errors) and tests in sequence.
+# Fast compile check across all targets including WASM (no codegen).
 check:
-	cargo fmt --all -- --check
-	cargo clippy -- -D warnings
-	cargo test --all
+	cargo check --all-targets --all-features
+	cargo check --target wasm32-unknown-unknown
 
 # Build and open the crate documentation.
 doc:

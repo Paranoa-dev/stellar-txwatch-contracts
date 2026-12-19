@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `set_alert_active`: a single-flag toggle that leaves rules, label,
 //! webhook hash and tags untouched (#412).
 

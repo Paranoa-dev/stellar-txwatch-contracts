@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Storage helpers for the watcher registry.
 //!
 //! All reads and writes to instance and persistent storage go through these

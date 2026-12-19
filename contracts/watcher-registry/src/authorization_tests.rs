@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `is_watcher_authorized` across many watchers, removals, and expiry (#485).
 //!
 //! The check currently reads the full watcher list on every call. These tests pin the result

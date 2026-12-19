@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `get_alert_count_for_contract`: the live alert count for one
 //! target contract, which must agree with `get_alert_ids_for_contract`.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for per-alert tags in `batch_register_alerts` (#428).
 //!
 //! `AlertInput` gains an optional `tags` field. Each batch entry is validated

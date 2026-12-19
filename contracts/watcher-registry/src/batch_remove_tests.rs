@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `batch_remove_watchers` (#421).
 
 #![cfg(test)]

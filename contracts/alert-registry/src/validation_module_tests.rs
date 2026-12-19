@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Behavioural tests for the alert validation helpers (#430).
 //!
 //! These go through the public entry points so they hold before and after the

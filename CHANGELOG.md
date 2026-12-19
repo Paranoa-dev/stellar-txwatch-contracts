@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `make check` target runs `cargo check --all-targets --all-features` and `cargo check --target wasm32-unknown-unknown` for a fast compile check without a full release build (#642).
+- SPDX `Apache-2.0` license headers on all `.rs` and `.ts` source files; CI already enforces the check via the `Check SPDX license headers` step in `ci.yml` (#644).
+- `publish-bindings` workflow step for `@tx-wat/watcher-registry-bindings` mirrors the existing alert-registry publishing pipeline (#643).
+
+### Changed
+- `bindings/watcher-registry` package renamed from `@tx-wat/watcher-registry` to `@tx-wat/watcher-registry-bindings` to match the alert-registry naming convention; added `publish-bindings` npm script (#643).
+- `CONTRIBUTING.md` Changelog section expanded with Keep a Changelog format reference, Conventional Commits note, and explicit rules for when an entry is required (#645).
+
+### Added
 - `AlertRegistry::get_alert_summary(owner) -> AlertSummary` returns `{ total, active, inactive }` in one call (#419).
 - `WatcherRegistry::batch_remove_watchers(admin, watchers) -> Result<u32, ContractError>` removes up to `MAX_BATCH_SIZE` (20) watchers in one call, skipping unregistered addresses and emitting `watcher.remove` per removed address. Returns `BatchTooLarge` for oversized batches (#421).
 - Optional `note: Option<String>` (max 128 bytes) on `propose_webhook`, included in the `alert.wh_prop` event data and not stored on-chain (#420).

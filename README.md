@@ -106,13 +106,15 @@ Coverage targets:
 
 ## TypeScript Bindings
 
-TypeScript bindings for the AlertRegistry contract are available on npm:
+TypeScript bindings for both contracts are published to npm:
 
 ```bash
 npm install @tx-wat/alert-registry-bindings
+npm install @tx-wat/watcher-registry-bindings
 ```
 
-See [bindings/alert-registry/README.md](bindings/alert-registry/README.md) for usage examples.
+See [bindings/alert-registry/README.md](bindings/alert-registry/README.md) and
+[bindings/watcher-registry/README.md](bindings/watcher-registry/README.md) for usage examples.
 
 To generate bindings locally:
 

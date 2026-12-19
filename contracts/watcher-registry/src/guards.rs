@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared guard helpers for the watcher registry contract.
 //!
 //! Centralises the authorization and circuit-breaker checks used by

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /**
  * Listens for AlertRegistry events from Soroban RPC and prints each one (#258).
  *
