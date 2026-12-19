@@ -62,6 +62,18 @@ mod rule_edge_tests;
 #[cfg(test)]
 mod bump_next_id_tests;
 
+#[cfg(test)]
+mod paused_register_alert_tests;
+
+#[cfg(test)]
+mod confirm_webhook_e2e_tests;
+
+#[cfg(test)]
+mod batch_owner_limit_tests;
+
+#[cfg(test)]
+mod webhook_hash_fuzz_tests;
+
 // ── TTL constants ─────────────────────────────────────────────────────────────
 
 /// Default TTL applied to persistent storage entries on every write.
