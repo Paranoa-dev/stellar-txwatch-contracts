@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for issue #212 — renew_alert_ttl / bump_alert must extend NextId TTL
 //!
 //! The fix ensures that calling `renew_alert_ttl` (or `bump_alert`) on a live

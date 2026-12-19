@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Issue #496: `bump_alert` must keep the global ID counter alive, so a
 //! registration made after a long gap still gets a fresh ID and cannot collide
 //! with an existing alert.

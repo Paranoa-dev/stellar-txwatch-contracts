@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Cross-contract watcher gating between `AlertRegistry` and `WatcherRegistry` (#262).
 //!
 //! Mirrors the gating path in `assert_watcher_if_configured`. The issue names the error

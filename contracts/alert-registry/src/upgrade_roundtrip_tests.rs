@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Stored alerts round-trip through the storage keys, as a stand-in for an upgrade check (#271).
 //!
 //! A real upgrade test needs two deployed WASM versions, and this repo has one. Instead this checks

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Boundary cases for the paginated alert queries (#265).
 //!
 //! Five alerts are registered for one target contract, labelled `a0`..`a4` in ID order, so each

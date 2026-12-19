@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for `get_active_alert_count` across registrations, removals, and owners (#484).
 //!
 //! The count is computed by checking each owned ID. These tests pin the observable result so a

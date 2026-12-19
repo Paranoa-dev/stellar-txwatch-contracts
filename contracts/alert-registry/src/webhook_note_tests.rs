@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for the optional `note` argument of `propose_webhook` (#420).
 //!
 //! The note must appear in the `alert.wh_prop` event data, must not be written

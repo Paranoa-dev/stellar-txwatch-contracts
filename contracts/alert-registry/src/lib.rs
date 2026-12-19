@@ -1,4 +1,5 @@
-﻿#![no_std]
+// SPDX-License-Identifier: Apache-2.0
+#![no_std]
 #![warn(clippy::pedantic)]
 use soroban_sdk::{
     contract, contractimpl, contracttype, contracterror, panic_with_error, symbol_short, vec, Address, Env, IntoVal, String, TryFromVal, Val, Vec,
