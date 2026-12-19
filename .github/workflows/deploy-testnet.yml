@@ -41,3 +41,9 @@ jobs:
         env:
           DEPLOYER_PRIVATE_KEY: ${{ secrets.DEPLOYER_PRIVATE_KEY }}
           RPC_URL: ${{ secrets.RPC_URL }}
+
+      - name: Post-deploy verification
+        run: NETWORK=testnet ./scripts/verify.sh
+        env:
+          ALERT_CONTRACT_ID: ${{ secrets.ALERT_CONTRACT_ID }}
+          WATCHER_CONTRACT_ID: ${{ secrets.WATCHER_CONTRACT_ID }}
