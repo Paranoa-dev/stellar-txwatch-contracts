@@ -1,10 +1,16 @@
 #![no_std]
 #![warn(clippy::pedantic)]
+#![deny(missing_docs)]
+
+//! On-chain registry for authorized watcher nodes.
+//!
+//! See [`WatcherRegistry`] for the main contract documentation.
 use soroban_sdk::{
     contract, contractimpl, contracttype, contracterror, symbol_short, vec, Address, Env, Symbol, Vec,
 };
 
 mod guards;
+mod storage;
 
 /// Number of ledgers to extend instance storage TTL by on each access.
 /// At ~5s per ledger this is roughly 30 days.
@@ -29,11 +35,8 @@ pub const CAPACITY_WARN_PERCENT: u32 = 80;
 /// Maximum byte length of a watcher label.
 pub const MAX_LABEL_BYTES: u32 = 64;
 
-/// Maximum page size for paginated watcher reads.
-pub const MAX_PAGE_LIMIT: u32 = 50;
-
 /// Maximum page size accepted by `get_all_watchers_paginated`.
-pub const MAX_PAGE_LIMIT: u32 = 100;
+pub const MAX_PAGE_LIMIT: u32 = 50;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -41,8 +44,11 @@ pub const MAX_PAGE_LIMIT: u32 = 100;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum ContractError {
+    /// Returned when `initialize` is called on an already-initialized registry.
     AlreadyInitialized = 1,
+    /// Returned when the caller is not an authorized admin.
     Unauthorized = 2,
+    /// Returned when a function requiring initialization is called before it.
     NotInitialized = 3,
     /// Returned when trying to remove the last admin, which would lock the contract.
     LastAdmin = 4,
@@ -394,7 +400,7 @@ impl WatcherRegistry {
         }
 
         env.storage().instance().set(&DataKey::Watchers, &current);
-        Self::extend_instance_ttl(&env);
+        storage::extend_instance_ttl(&env);
 
         for _ in 0..count {
             Self::decrement_watcher_count(&env);
@@ -610,7 +616,7 @@ impl WatcherRegistry {
     /// This is a read-only query: no auth is required and it works while paused.
     #[must_use]
     pub fn is_watcher_authorized_at(env: Env, watcher: Address, at: u64) -> bool {
-        Self::extend_instance_ttl(&env);
+        storage::extend_instance_ttl(&env);
         let watchers = Self::load_watchers(&env);
         for i in 0..watchers.len() {
             if watchers.get(i).unwrap() == watcher {
@@ -651,7 +657,7 @@ impl WatcherRegistry {
 
         let empty: Vec<Address> = vec![&env];
         env.storage().instance().set(&DataKey::Watchers, &empty);
-        Self::extend_instance_ttl(&env);
+        storage::extend_instance_ttl(&env);
 
         // Reset the count to zero
         env.storage().instance().set(&DataKey::WatcherCount, &0u32);
@@ -690,8 +696,17 @@ impl WatcherRegistry {
 
     /// Get the primary admin address (first in the admin set).
     ///
-    /// Kept for backwards compatibility. Prefer [`get_admins`] when you need
-    /// the full admin set.
+    /// Kept for backwards compatibility. Prefer [`WatcherRegistry::get_admins`]
+    /// when you need the full admin set.
+    pub fn get_admin(env: Env) -> Result<Address, ContractError> {
+        if !env.storage().instance().has(&DataKey::Admins) {
+            return Err(ContractError::NotInitialized);
+        }
+        let admins = Self::load_admins(&env);
+        // load_admins guarantees at least one entry after initialization
+        Ok(admins.get(0).unwrap())
+    }
+
     /// Return `true` if [`WatcherRegistry::initialize`] has already been called.
     ///
     /// Read-only entrypoint, requires no authorization.
@@ -735,15 +750,6 @@ impl WatcherRegistry {
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────────
-
-    /// Extend the instance storage TTL so a dormant registry is not archived.
-    ///
-    /// Called from every mutating entrypoint and from the hot read path
-    /// (`is_watcher_authorized` / `is_authorized`) to keep the instance alive
-    /// during low-activity periods.
-    fn extend_instance_ttl(env: &Env) {
-        env.storage().instance().extend_ttl(DEFAULT_TTL, DEFAULT_TTL);
-    }
 
     fn increment_watcher_count(env: &Env) {
         let count: u32 = env

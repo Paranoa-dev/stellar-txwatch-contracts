@@ -27,6 +27,7 @@ pub fn load_admins(env: &Env) -> Vec<Address> {
 }
 
 /// Load the authorized watcher list, or an empty vec.
+/// Load the authorized watcher list, or an empty vec.
 pub fn load_watchers(env: &Env) -> Vec<Address> {
     env.storage()
         .persistent()
@@ -186,18 +187,21 @@ mod tests {
     }
 }
 
+/// Persist a [`WatcherInfo`] record for `watcher`.
 pub fn save_info(env: &Env, watcher: &Address, info: &WatcherInfo) {
     env.storage()
         .persistent()
         .set(&DataKey::WatcherInfo(watcher.clone()), info);
 }
 
+/// Load the [`WatcherInfo`] record for `watcher`, or `None` if absent.
 pub fn load_info(env: &Env, watcher: &Address) -> Option<WatcherInfo> {
     env.storage()
         .persistent()
         .get(&DataKey::WatcherInfo(watcher.clone()))
 }
 
+/// Remove the [`WatcherInfo`] record for `watcher` from persistent storage.
 pub fn remove_info(env: &Env, watcher: &Address) {
     env.storage()
         .persistent()

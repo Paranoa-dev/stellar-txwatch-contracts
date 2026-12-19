@@ -83,6 +83,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      # Issue #637 — Enforce missing_docs at compile time (deny missing_docs is in lib.rs)
+      - name: Check missing docs (alert-registry)
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p alert-registry
+
+      - name: Check missing docs (watcher-registry)
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps -p watcher-registry
+
       # Issue #291 — Rustdoc link check
       - name: Docs
         run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
