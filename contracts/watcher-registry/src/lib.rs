@@ -1069,6 +1069,18 @@ mod batch_register_tests;
 mod watcher_stress_tests;
 
 #[cfg(test)]
+mod replace_watcher_tests;
+
+#[cfg(test)]
+mod batch_remove_unregistered_tests;
+
+#[cfg(test)]
+mod register_watcher_idempotent_tests;
+
+#[cfg(test)]
+mod renew_all_watchers_tests;
+
+#[cfg(test)]
 mod tests {
     use soroban_sdk::{
         symbol_short,
