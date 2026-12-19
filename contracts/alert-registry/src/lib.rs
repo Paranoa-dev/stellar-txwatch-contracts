@@ -105,6 +105,20 @@ pub const MAX_TAGS: u32 = 10;
 /// Maximum length in bytes of a single tag.
 pub const MAX_TAG_BYTES: u32 = 32;
 
+/// Hard floor for the per-owner active alert limit (#650).
+///
+/// When an admin calls [`AlertRegistry::set_per_owner_alert_limit`] with a
+/// non-zero value, that value must be at least `MIN_LIMIT_FLOOR`. This
+/// prevents an admin from accidentally (or maliciously) setting a cap so low
+/// that legitimate owners cannot register any alerts at all.
+///
+/// The sentinel value `0` — meaning "no cap" — is always allowed; only
+/// non-zero values are subject to this floor.
+///
+/// Note: an admin may set `limit = 0` to remove the cap entirely. Only an
+/// admin can do this; alert owners cannot change their own limit.
+pub const MIN_LIMIT_FLOOR: u32 = 1_000;
+
 /// Storage key variants used to address persistent and instance entries.
 #[contracttype]
 pub enum DataKey {
@@ -127,6 +141,14 @@ pub enum DataKey {
     Paused,
     /// Address of the configured `WatcherRegistry` (instance storage).
     WatcherRegistry,
+    /// Ledger timestamp of the most recent admin action (instance storage).
+    ///
+    /// Written by every admin-only mutating entry point. Readable via
+    /// [`AlertRegistry::get_last_admin_action_timestamp`] without requiring auth
+    /// or event indexing (#653).
+    LastAdminAction,
+    /// Delegate address allowed to renew one alert's TTL (#425).
+    Delegate(u64),
 }
 
 #[contracterror]
@@ -284,6 +306,35 @@ use watcher_registry_interface::WatcherRegistryClient as ExtWatcherClient;
 impl AlertRegistry {
     // ── Admin / configuration ─────────────────────────────────────────────
 
+    /// Return the ledger timestamp of the most recent admin action, or `None`
+    /// if no admin action has been recorded since deployment (#653).
+    ///
+    /// This is a lightweight audit signal: it lets operators confirm that admin
+    /// activity is occurring (or not) without requiring off-chain event indexing.
+    /// The timestamp is updated by every admin-only mutating entry point
+    /// (`initialize`, `transfer_admin`, `add_admin`, `remove_admin`,
+    /// `set_per_owner_alert_limit`, `set_paused`, `set_watcher_registry`,
+    /// `pause_alert`, `unpause_alert`, `remove_alert_by_admin`).
+    ///
+    /// No auth is required; this is a read-only entrypoint.
+    #[must_use]
+    pub fn get_last_admin_action_timestamp(env: Env) -> Option<u64> {
+        env.storage()
+            .instance()
+            .get(&DataKey::LastAdminAction)
+    }
+
+    /// Record the current ledger timestamp as the most recent admin action.
+    ///
+    /// Called at the end of every admin-only mutating entry point. Stored in
+    /// instance storage because admin activity is contract-global, not per-alert.
+    fn record_admin_action(env: &Env) {
+        let now = env.ledger().timestamp();
+        env.storage()
+            .instance()
+            .set(&DataKey::LastAdminAction, &now);
+    }
+
     /// Initialize the optional admin role for the registry. Can only be called once.
     pub fn initialize(env: Env, admin: Address) -> Result<(), ContractError> {
         if env.storage().instance().has(&DataKey::Admin) {
@@ -292,6 +343,7 @@ impl AlertRegistry {
         Self::set_admins(&env, &vec![&env, admin.clone()]);
         // Emit the admin.init event on first initialisation only (#246).
         env.events().publish((symbol_short!("admin"), symbol_short!("init")), admin);
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -313,6 +365,7 @@ impl AlertRegistry {
         Self::assert_admin(&env, &admin)?;
         Self::set_admins(&env, &vec![&env, new_admin.clone()]);
         env.events().publish((symbol_short!("admin"), symbol_short!("transfer")), (admin, new_admin));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -334,6 +387,7 @@ impl AlertRegistry {
         Self::set_admins(&env, &admins);
         env.events()
             .publish((symbol_short!("admin"), symbol_short!("add")), (caller, new_admin));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -368,6 +422,7 @@ impl AlertRegistry {
         Self::set_admins(&env, &updated);
         env.events()
             .publish((symbol_short!("admin"), symbol_short!("remove")), (caller, target_admin));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -390,7 +445,8 @@ impl AlertRegistry {
     ///
     /// Passing `limit = 0` **disables** the per-owner cap entirely.  Once set,
     /// any owner may register an unlimited number of alerts.  This is the
-    /// intended way to clear a previously configured limit.
+    /// intended way to clear a previously configured limit.  Only an admin may
+    /// set the limit to `0`; alert owners cannot modify their own cap.
     ///
     /// Note that there is no storage-level way to distinguish "limit was never
     /// configured" from "admin explicitly set limit to 0" — both return `0` from
@@ -399,11 +455,10 @@ impl AlertRegistry {
     ///
     /// # Accepted values
     ///
-    /// Every `u32` value is accepted. There is no minimum beyond `0`, which
-    /// means "unlimited". A call with `0` removes an existing cap, so check the
-    /// value before submitting. `ContractError::LimitTooLong` is no longer
-    /// returned by this function; the variant is kept so existing error codes
-    /// do not change.
+    /// `0` (no cap) is always accepted. Any non-zero value must be at least
+    /// [`MIN_LIMIT_FLOOR`] (`1_000`). This prevents accidental or malicious caps
+    /// so low that owners cannot register any alerts. Values below the floor
+    /// return [`ContractError::LimitTooLow`].
     ///
     /// # Auth
     /// Requires a valid Stellar auth signature from `admin`.
@@ -411,7 +466,8 @@ impl AlertRegistry {
     /// # Errors
     /// Returns [`ContractError::NotInitialized`] if the registry has never been
     /// initialised.  Returns [`ContractError::Unauthorized`] if `admin` is not
-    /// the current admin address.
+    /// the current admin address.  Returns [`ContractError::LimitTooLow`] if
+    /// `limit` is non-zero and below [`MIN_LIMIT_FLOOR`].
     ///
     /// # Events
     /// Emits `(Symbol("admin"), Symbol("limit"))` with data `(admin: Address, limit: u32)`.
@@ -422,13 +478,16 @@ impl AlertRegistry {
     ) -> Result<(), ContractError> {
         admin.require_auth();
         Self::assert_admin(&env, &admin)?;
-        // Reject accidentally-low non-zero limits. `0` is the explicit "no limit" sentinel.
-        if limit != 0 && limit < 1 {
+        // `0` is the "no cap" sentinel and is always allowed.
+        // Any non-zero value must be at least MIN_LIMIT_FLOOR so that no admin
+        // can set a cap so small that owners cannot register any alerts (#650).
+        if limit != 0 && limit < MIN_LIMIT_FLOOR {
             return Err(ContractError::LimitTooLow);
         }
         env.storage().instance().set(&DataKey::Limit, &limit);
         // Record every limit change on-chain, so the audit trail shows it (#248).
         env.events().publish((symbol_short!("admin"), symbol_short!("limit")), (admin, limit));
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -451,6 +510,7 @@ impl AlertRegistry {
             symbol_short!("unpause")
         };
         env.events().publish((symbol_short!("admin"), topic), admin);
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -493,6 +553,7 @@ impl AlertRegistry {
         env.storage()
             .instance()
             .set(&DataKey::WatcherRegistry, &watcher_registry);
+        Self::record_admin_action(&env);
         Ok(())
     }
 
@@ -714,6 +775,7 @@ impl AlertRegistry {
             (symbol_short!("alert"), symbol_short!("update")),
             (config_id, admin.clone(), active),
         );
+        Self::record_admin_action(env);
         Ok(())
     }
 
@@ -1001,6 +1063,63 @@ impl AlertRegistry {
         Ok(())
     }
 
+    /// Cancel a pending webhook rotation (optional cleanup after `propose_webhook`).
+    ///
+    /// Clears `pending_webhook_hash` without promoting it to `webhook_hash`.
+    /// The live webhook URL is unchanged. This addresses the scenario where an
+    /// attacker who briefly gains the owner's signing key calls `propose_webhook`,
+    /// setting a pending hash the owner does not want. The legitimate owner can
+    /// call `cancel_webhook_proposal` to discard the pending hash before it is
+    /// confirmed (#652).
+    ///
+    /// Returns [`ContractError::NoPendingWebhook`] if no rotation is in progress,
+    /// so the call is idempotent-safe (calling twice returns an error on the
+    /// second attempt rather than silently succeeding).
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `caller`, who must also be
+    /// the original owner of the alert.
+    ///
+    /// # Errors
+    /// Returns [`ContractError::AlertNotFound`] if `config_id` does not exist.
+    /// Returns [`ContractError::Unauthorized`] if `caller` is not the alert owner.
+    /// Returns [`ContractError::NoPendingWebhook`] if there is no pending proposal.
+    ///
+    /// # Events
+    /// Emits `(Symbol("alert"), Symbol("wh_cancel"))` with data `(id: u64, caller: Address)`.
+    pub fn cancel_webhook_proposal(
+        env: Env,
+        caller: Address,
+        config_id: u64,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::assert_not_paused(&env)?;
+
+        let mut config: AlertConfig = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Alert(config_id))
+            .ok_or(ContractError::AlertNotFound)?;
+
+        Self::assert_owner(&config, &caller)?;
+
+        if config.pending_webhook_hash.is_none() {
+            return Err(ContractError::NoPendingWebhook);
+        }
+
+        config.pending_webhook_hash = None;
+        config.updated_at = env.ledger().timestamp();
+
+        write_persistent(&env, &DataKey::Alert(config_id), &config);
+
+        env.events().publish(
+            (symbol_short!("alert"), symbol_short!("wh_cncl")),
+            (config_id, caller),
+        );
+
+        Ok(())
+    }
+
     /// Update only the label of an existing alert, leaving rules and webhook hash unchanged.
     ///
     /// Use this when you want to rename an alert without touching its rules or
@@ -1107,6 +1226,7 @@ impl AlertRegistry {
             &admin,
             Removal::ByAdmin { owner: &owner },
         );
+        Self::record_admin_action(&env);
         Ok(())
     }
 

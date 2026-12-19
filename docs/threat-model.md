@@ -137,6 +137,68 @@ This section covers threats specific to `WatcherRegistry`. Each threat lists the
 **Mitigation:** Pause only with a documented reason, and unpause as soon as the incident is resolved. Keep an admin key available to unpause even when the primary admin is unavailable (see W2).
 **Residual risk:** Medium. A pause can freeze the response to an active incident, so pausing should be a deliberate, logged decision.
 
+---
+
+## Webhook URL Confidentiality
+
+Webhook URLs are stored on-chain only as SHA-256 hashes; the raw URL is never written to contract storage. This protects URLs from casual enumeration, but SHA-256 is a deterministic function. An attacker who can enumerate a finite set of candidate URLs (e.g. common SaaS webhook domains, known notification services, or URLs derived from an owner's public profile) can compute SHA-256 for each candidate and compare the result to the stored hash.
+
+### Attack surface
+
+**Pre-image enumeration**: An attacker submits a list of guessed webhook URLs, hashes each one with SHA-256, and checks the resulting digests against the `webhook_hash` fields visible in on-chain state. If a URL appears in the candidate list, the attacker learns the owner's exact webhook endpoint. This reveals the owner's notification infrastructure and may allow targeted suppression or spoofing of alerts.
+
+**Who is at risk**: Owners whose webhook endpoints are predictable — for example, standard Slack, Discord, or PagerDuty URL patterns, or endpoints hosted on shared SaaS domains with enumerable path components.
+
+### Mitigations
+
+1. **Secret nonce suffix (recommended)**: Owners should append a high-entropy secret nonce to the webhook URL before hashing. For example, hash `https://example.com/hooks/alerts?token=<32-byte-random-hex>` rather than the bare URL. Because the nonce is never stored anywhere but the owner's own system, an attacker who does not know the nonce cannot construct the pre-image even if they know the base URL.
+
+2. **Non-guessable paths**: Use webhook endpoints with long, random path components (UUID-style tokens) that are not derivable from public information.
+
+3. **Off-chain URL confidentiality**: Treat webhook URLs as secrets with the same care as API keys. Do not embed them in public source code, logs, or documentation.
+
+The contract intentionally does not enforce nonce use: it cannot distinguish a bare URL hash from a salted one. The responsibility for pre-image resistance sits with the alert owner.
+
+### Residual risk
+
+An owner who hashes a bare, predictable URL gains only weak confidentiality. The hash does not prevent URL enumeration from a small or structured guess space. Owners of high-value monitoring setups should use the nonce pattern described above.
+
+---
+
+## Admin Activity Audit Trail
+
+Admin actions (initialization, admin set changes, limit changes, pause/unpause, watcher registry configuration, alert pause/unpause, and admin-initiated alert removal) each record the current ledger timestamp in instance storage under the `LastAdminAction` key.
+
+The public read entrypoint `get_last_admin_action_timestamp` returns this timestamp (or `None` if no admin action has occurred). This provides a lightweight on-chain signal for operators who want to verify that admin activity is or is not occurring without deploying a full event indexer.
+
+This is a supplement to, not a replacement for, event-based audit trails. Each admin action still emits a typed event; `get_last_admin_action_timestamp` only tells you *when* the most recent action occurred, not *what* it was or *who* performed it.
+
+---
+
+## AlertRegistry Attack Scenarios (continued)
+
+### A7. Attacker uses `propose_webhook` to set a hostile pending hash
+
+**Vector:** An attacker who briefly controls the owner's signing key calls `propose_webhook` to stage a new webhook hash. They cannot call `confirm_webhook` once the owner recovers their key (since `confirm_webhook` also requires owner auth), but the pending hash remains stored and may confuse the owner or off-chain tooling that reads `pending_webhook_hash`.
+
+**Outcome:** The live `webhook_hash` is not changed. Only `pending_webhook_hash` is set, which is never used by watchers unless the owner later calls `confirm_webhook`. The impact is confusion and a stale pending entry, not webhook takeover.
+
+**Mitigation:** The `cancel_webhook_proposal` entrypoint allows the legitimate owner to clear `pending_webhook_hash` without promoting it. Owners who detect unexpected `wh_prop` events should call `cancel_webhook_proposal` immediately. Event monitoring on `wh_prop` is recommended for alert owners with high-value configurations.
+
+**Residual risk:** Low for the live webhook (unchanged). Medium for operational confusion if the owner does not monitor `wh_prop` events. Mitigated by `cancel_webhook_proposal`.
+
+### A8. Admin sets per-owner limit below the minimum floor
+
+**Vector:** An admin calls `set_per_owner_alert_limit` with a very small non-zero value (e.g. `1`), effectively blocking most owners from registering meaningful alert sets.
+
+**Outcome:** With the `MIN_LIMIT_FLOOR` constant enforced, any non-zero limit below `1_000` is rejected with `ContractError::LimitTooLow`. The sentinel value `0` (no cap) is always accepted. This prevents both accidental misconfiguration and a compromised admin from using the limit as a denial-of-service tool.
+
+**Mitigation:** `MIN_LIMIT_FLOOR = 1_000` is enforced at the contract level (#650). Operational procedures should require a second admin to review limit changes.
+
+**Residual risk:** Low. The floor prevents the most severe misconfiguration. A compromised admin can still set the limit to `1_000`, which may still be low for some use cases, but cannot set it lower without admin key rotation procedures being invoked.
+
+---
+
 ## Security Properties Summary
 
 | Property | Enforced by contract |
@@ -147,8 +209,12 @@ This section covers threats specific to `WatcherRegistry`. Each threat lists the
 | Only owner can mutate their own alerts | ✅ |
 | Per-owner alert cap enforced | ✅ |
 | Alert ID overflow prevented (checked arithmetic) | ✅ |
+| Per-owner limit floor (`MIN_LIMIT_FLOOR = 1_000`) enforced | ✅ |
+| Admin activity timestamp readable on-chain | ✅ |
+| Pending webhook proposal cancellable by owner | ✅ |
 | Admin key compromise protection | ❌ |
 | Off-chain watcher behavior enforcement | ❌ |
 | Multi-sig / time-lock on admin actions | ❌ |
 | Semantic validity of alert rules | ❌ |
 | Off-chain cache freshness | ❌ |
+| Webhook URL pre-image resistance (nonce use) | ❌ (owner responsibility) |
