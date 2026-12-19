@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 fn main() {
     // On Windows/GNU the cdylib crate-type causes a PE export-table overflow
     // (>65535 symbols) when soroban-sdk testutils are linked in.

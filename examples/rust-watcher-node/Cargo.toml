@@ -1,0 +1,10 @@
+[package]
+name = "rust-watcher-node"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal watcher node example: cross-calls WatcherRegistry and AlertRegistry in sequence."
+license = "MIT"
+publish = false
+
+[dependencies]
+soroban-sdk = { version = "23.0.0" }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Owners cannot see or change each other's alerts (#269).
 
 #![cfg(test)]

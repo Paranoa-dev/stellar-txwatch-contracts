@@ -1,13 +1,13 @@
-# @tx-wat/watcher-registry
+# @tx-wat/watcher-registry-bindings
 
-[![npm version](https://img.shields.io/npm/v/@tx-wat/watcher-registry.svg)](https://www.npmjs.com/package/@tx-wat/watcher-registry)
+[![npm version](https://img.shields.io/npm/v/@tx-wat/watcher-registry-bindings.svg)](https://www.npmjs.com/package/@tx-wat/watcher-registry-bindings)
 
 TypeScript bindings for the WatcherRegistry Soroban smart contract.
 
 ## Install
 
 ```sh
-npm install @tx-wat/watcher-registry
+npm install @tx-wat/watcher-registry-bindings
 ```
 
 ## Testnet contract ID
@@ -25,7 +25,7 @@ wrapped in `try/catch` to surface the generated error types.
 ### 1. Initialize the registry
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -46,7 +46,7 @@ try {
 ### 2. Add / remove an admin
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -71,7 +71,7 @@ try {
 ### 3. Register and remove a watcher
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -81,11 +81,16 @@ const client = new Client({
 
 try {
   const watcher = "G...WATCHER_ADDRESS";
-  const registerTx = await client.register_watcher({ watcher });
+  // expires_at is optional; omit it for a permanent authorization.
+  const registerTx = await client.register_watcher({
+    admin,
+    watcher,
+    label: "node-eu-1",
+  });
   const registerResult = await registerTx.signAndSend();
   console.log("watcher registered:", registerResult);
 
-  const removeTx = await client.remove_watcher({ watcher });
+  const removeTx = await client.remove_watcher({ admin, watcher });
   const removeResult = await removeTx.signAndSend();
   console.log("watcher removed:", removeResult);
 } catch (err) {
@@ -96,7 +101,7 @@ try {
 ### 4. Check authorization (is_authorized)
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -106,7 +111,7 @@ const client = new Client({
 
 try {
   const watcher = "G...WATCHER_ADDRESS";
-  const authorized = await client.is_authorized({ watcher });
+  const authorized = await client.is_watcher_authorized({ watcher });
   console.log("authorized:", authorized); // boolean
 } catch (err) {
   console.error("is_authorized failed:", err);
@@ -116,7 +121,7 @@ try {
 ### 5. List all watchers (get_all_watchers)
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -135,7 +140,7 @@ try {
 ### 6. Get watcher count
 
 ```ts
-import { Client, networks } from "@tx-wat/watcher-registry";
+import { Client, networks } from "@tx-wat/watcher-registry-bindings";
 
 const client = new Client({
   contractId: networks.testnet.contractId,
@@ -155,7 +160,9 @@ try {
 
 | Method | Description |
 | --- | --- |
-| `register_watcher({ admin, watcher, expires_at? })` | Register a watcher, optionally expiring at a ledger timestamp |
+| `register_watcher({ admin, watcher, expires_at?, label? })` | Register a watcher, optionally expiring at a Unix-seconds timestamp and optionally labelled (max 64 bytes) |
 | `batch_register_watchers({ admin, watchers })` | Register up to 20 watchers; returns the number newly added |
-| `renew_watcher({ admin, watcher, new_expiry? })` | Extend (or clear) a watcher's expiry |
-| `set_paused({ admin, paused })` / `is_paused()` | Circuit breaker for mutating calls |
+| `batch_remove_watchers({ admin, watchers })` | Remove up to 20 watchers, skipping unknown addresses; returns the number removed |
+| `replace_watcher({ admin, old_watcher, new_watcher })` | Rotate a watcher address atomically |
+| `renew_watcher({ admin, watcher, new_expiry? })` | Set a new expiry, or clear it (`null`) to make the authorization permanent |
+| `set_paused({ admin, paused })` / `is_paused()` | Circuit breaker for mutating calls; reads and `is_watcher_authorized` keep working while paused |

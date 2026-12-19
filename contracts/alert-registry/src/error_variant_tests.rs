@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One test per `ContractError` variant that the compiled `AlertRegistry` can return (#259).
 //!
 //! `DuplicateAlertId` is not covered: duplicate IDs cannot be produced through the public API.

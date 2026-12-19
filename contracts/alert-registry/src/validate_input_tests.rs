@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `validate_alert_input` dry-run: same checks as `register_alert`, no auth,
 //! no storage writes (#417).
 

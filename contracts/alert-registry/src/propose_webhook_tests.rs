@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #![cfg(test)]
 //! Tests for `propose_webhook` hash validation (#444).
 

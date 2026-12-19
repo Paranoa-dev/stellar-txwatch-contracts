@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests for the single `DataKey` definition (#429).
 //!
 //! `lib.rs` and `types.rs` must share one `DataKey` enum. The compile-time

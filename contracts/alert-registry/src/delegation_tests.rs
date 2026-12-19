@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Owner-to-delegate TTL renewal (#425).
 //!
 //! A delegate may renew an alert's TTL on the owner's behalf. It must not be

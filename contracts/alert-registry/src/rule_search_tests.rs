@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `get_alerts_by_rule` returns only active alerts that contain the rule (#416).
 
 #![cfg(test)]

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Edge-case inputs for `validate_rules` (#263).
 //!
 //! This is a fixed table of hostile strings, not a randomized fuzz run. It checks that each one is

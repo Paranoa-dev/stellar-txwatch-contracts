@@ -14,12 +14,29 @@
 #                        contract is already deployed, upload/deploy is skipped.
 #   WATCHER_CONTRACT_ID  Existing Watcher Registry contract ID; same behavior.
 #
+# Structured JSON logs are emitted to stderr alongside the human-readable output.
+# Each log line is a JSON object: {"event":"...","contract":"...","tx_hash":"...","timestamp":"..."}.
+# CI log scrapers and deployment dashboards can parse these lines from stderr.
+#
 # Rollback: if a deploy partially fails, the contracts already deployed remain
 # on-chain. Re-run this script with ALERT_CONTRACT_ID / WATCHER_CONTRACT_ID set
 # to the successfully deployed IDs to skip re-uploading them and resume from the
 # failed step. To fully roll back, redeploy fresh contracts and update
 # DEPLOYMENTS.md with the new IDs.
 set -euo pipefail
+
+# --- Structured JSON logging helper ---
+# Emits a JSON log entry to stderr.
+# Usage: log_json <event> [contract_id] [tx_hash]
+log_json() {
+  local event="${1:-}"
+  local contract="${2:-}"
+  local tx_hash="${3:-}"
+  local timestamp
+  timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  printf '{"event":"%s","contract":"%s","tx_hash":"%s","timestamp":"%s"}\n' \
+    "$event" "$contract" "$tx_hash" "$timestamp" >&2
+}
 
 # --- Network selection ---
 NETWORK="${NETWORK:-testnet}"
@@ -49,7 +66,15 @@ case "$NETWORK" in
 IDENTITY="${STELLAR_IDENTITY:-deployer}"
 
 echo "==> Network: $NETWORK"
+log_json "deploy.start" "" ""
+
 echo "==> Checking Stellar CLI..."
+# Pin stellar-cli to avoid silent breakage on upstream releases (#632).
+# Update this version intentionally; do not remove the pin.
+STELLAR_CLI_VERSION="21.6.0"
+if ! stellar --version 2>/dev/null | grep -q "$STELLAR_CLI_VERSION"; then
+  cargo install --locked stellar-cli@"$STELLAR_CLI_VERSION"
+fi
 stellar --version
 
 if [[ "$NETWORK" == "testnet" ]]; then
@@ -71,6 +96,7 @@ contract_exists() {
 
 echo "==> Building contracts..."
 cargo build --release --target wasm32-unknown-unknown
+log_json "build.complete" "" ""
 
 ALERT_WASM="target/wasm32-unknown-unknown/release/alert_registry.wasm"
 WATCHER_WASM="target/wasm32-unknown-unknown/release/watcher_registry.wasm"
@@ -78,6 +104,7 @@ WATCHER_WASM="target/wasm32-unknown-unknown/release/watcher_registry.wasm"
 if contract_exists "${ALERT_CONTRACT_ID:-}"; then
   ALERT_ID="$ALERT_CONTRACT_ID"
   echo "==> Alert Registry already deployed ($ALERT_ID), skipping upload"
+  log_json "alert_registry.skipped" "$ALERT_ID" ""
 else
   echo "==> Deploying Alert Registry..."
   ALERT_ID=$(stellar contract deploy \
@@ -87,11 +114,13 @@ else
     --rpc-url "$RPC_URL" \
     --network-passphrase "$NETWORK_PASSPHRASE")
   echo "Alert Registry deployed: $ALERT_ID"
+  log_json "alert_registry.deployed" "$ALERT_ID" ""
 fi
 
 if contract_exists "${WATCHER_CONTRACT_ID:-}"; then
   WATCHER_ID="$WATCHER_CONTRACT_ID"
   echo "==> Watcher Registry already deployed ($WATCHER_ID), skipping upload"
+  log_json "watcher_registry.skipped" "$WATCHER_ID" ""
 else
   echo "==> Deploying Watcher Registry..."
   WATCHER_ID=$(stellar contract deploy \
@@ -101,19 +130,21 @@ else
     --rpc-url "$RPC_URL" \
     --network-passphrase "$NETWORK_PASSPHRASE")
   echo "Watcher Registry deployed: $WATCHER_ID"
+  log_json "watcher_registry.deployed" "$WATCHER_ID" ""
 fi
 
 ADMIN_ADDRESS=$(stellar keys address "$IDENTITY")
 
 echo "==> Initializing Watcher Registry..."
-stellar contract invoke \
+INIT_TX=$(stellar contract invoke \
   --id "$WATCHER_ID" \
   --source "$IDENTITY" \
   --network "$NETWORK" \
   --rpc-url "$RPC_URL" \
   --network-passphrase "$NETWORK_PASSPHRASE" \
   -- initialize \
-  --admin "$ADMIN_ADDRESS"
+  --admin "$ADMIN_ADDRESS")
+log_json "watcher_registry.initialized" "$WATCHER_ID" "${INIT_TX:-}"
 
 echo "==> Verifying Watcher Registry is callable..."
 stellar contract invoke \
@@ -123,6 +154,8 @@ stellar contract invoke \
   --rpc-url "$RPC_URL" \
   --network-passphrase "$NETWORK_PASSPHRASE" \
   -- get_admin
+
+log_json "deploy.complete" "" ""
 
 echo ""
 echo "==> Deployment complete ($NETWORK). Update DEPLOYMENTS.md with:"
