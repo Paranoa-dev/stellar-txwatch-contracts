@@ -47,8 +47,11 @@ pub const MAX_PAGE_LIMIT: u32 = 50;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum ContractError {
+    /// Returned when `initialize` is called on an already-initialized registry.
     AlreadyInitialized = 1,
+    /// Returned when the caller is not an authorized admin.
     Unauthorized = 2,
+    /// Returned when a function requiring initialization is called before it.
     NotInitialized = 3,
     /// Returned when trying to remove the last admin, which would lock the contract.
     LastAdmin = 4,
@@ -810,7 +813,7 @@ impl WatcherRegistry {
 
         let empty: Vec<Address> = vec![&env];
         env.storage().instance().set(&DataKey::Watchers, &empty);
-        Self::extend_instance_ttl(&env);
+        storage::extend_instance_ttl(&env);
 
         // Reset the count to zero using the canonical key
         env.storage().instance().set(&DataKey::WatcherCount, &0u32);

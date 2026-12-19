@@ -57,10 +57,12 @@ pub fn extend_next_id_ttl(env: &Env) {
 
 // ── Alert CRUD ────────────────────────────────────────────────────────────────
 
+/// Load an [`AlertConfig`] by its ID, or `None` if not present.
 pub fn get_alert(env: &Env, id: u64) -> Option<AlertConfig> {
     env.storage().persistent().get(&DataKey::Alert(id))
 }
 
+/// Write an [`AlertConfig`] and extend its TTL.
 pub fn set_alert(env: &Env, id: u64, config: &AlertConfig) {
     env.storage().persistent().set(&DataKey::Alert(id), config);
     env.storage()
@@ -68,14 +70,17 @@ pub fn set_alert(env: &Env, id: u64, config: &AlertConfig) {
         .extend_ttl(&DataKey::Alert(id), DEFAULT_TTL, DEFAULT_TTL);
 }
 
+/// Remove an alert entry from persistent storage.
 pub fn remove_alert(env: &Env, id: u64) {
     env.storage().persistent().remove(&DataKey::Alert(id));
 }
 
+/// Return `true` if an alert with the given ID is currently in storage.
 pub fn has_alert(env: &Env, id: u64) -> bool {
     env.storage().persistent().has(&DataKey::Alert(id))
 }
 
+/// Extend the TTL of an alert entry without modifying its data.
 /// Extend the TTL of an alert entry without modifying its data.
 pub fn extend_alert_ttl(env: &Env, id: u64) {
     env.storage()
@@ -238,6 +243,7 @@ pub fn configs_for_ids(env: &Env, ids: &Vec<u64>) -> Vec<AlertConfig> {
     out
 }
 
+/// Paginate a list of alert IDs, returning configs for the requested slice.
 pub fn configs_paginated(env: &Env, ids: &Vec<u64>, offset: u32, limit: u32) -> Vec<AlertConfig> {
     let mut out: Vec<AlertConfig> = vec![env];
     let len = ids.len();
@@ -254,24 +260,29 @@ pub fn configs_paginated(env: &Env, ids: &Vec<u64>, offset: u32, limit: u32) -> 
 
 // ── Admin / limit ─────────────────────────────────────────────────────────────
 
+/// Return the stored admin address, or `None` if uninitialized.
 pub fn get_admin(env: &Env) -> Option<soroban_sdk::Address> {
     env.storage().instance().get(&symbol_short!("ADMIN"))
 }
 
+/// Persist the admin address in instance storage.
 pub fn set_admin(env: &Env, admin: &Address) {
     env.storage().instance().set(&symbol_short!("ADMIN"), admin);
 }
 
+/// Return `true` if an admin has been stored.
 pub fn has_admin(env: &Env) -> bool {
     env.storage().instance().has(&symbol_short!("ADMIN"))
 }
 
+/// Return the per-owner alert limit, or `None` if none has been set.
 pub fn get_limit(env: &Env) -> Option<u32> {
     env.storage()
         .instance()
         .get(&symbol_short!("LIMIT"))
 }
 
+/// Persist the per-owner alert limit.
 pub fn set_limit(env: &Env, limit: u32) {
     env.storage().instance().set(&symbol_short!("LIMIT"), &limit);
 }
@@ -286,6 +297,7 @@ pub fn is_paused(env: &Env) -> bool {
         .unwrap_or(false)
 }
 
+/// Persist the paused flag in instance storage.
 /// Persist the paused flag in instance storage.
 pub fn set_paused(env: &Env, paused: bool) {
     env.storage().instance().set(&symbol_short!("PAUSED"), &paused);

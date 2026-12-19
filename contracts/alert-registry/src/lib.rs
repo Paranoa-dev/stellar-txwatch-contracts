@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #![no_std]
 #![warn(clippy::pedantic)]
+#![deny(missing_docs)]
+
+//! On-chain registry for alert configurations.
+//!
+//! See [`AlertRegistry`] for the main contract documentation.
 use soroban_sdk::{
     contract, contractimpl, contracttype, contracterror, panic_with_error, symbol_short, vec, Address, Env, IntoVal, String, TryFromVal, Val, Vec,
 };
@@ -157,19 +162,28 @@ pub enum DataKey {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum ContractError {
+    /// Returned when the caller is not an authorized admin.
     Unauthorized = 1,
+    /// Returned when the specified alert ID does not exist or has expired.
     AlertNotFound = 2,
+    /// Returned when `initialize` is called on an already-initialized registry.
     AlreadyInitialized = 3,
+    /// Returned when a function requiring initialization is called before it.
     NotInitialized = 4,
     /// Returned when a watcher registry is configured and the querying address
     /// is not a registered watcher.
     NotAWatcher = 5,
     /// Returned when `webhook_hash` is not exactly 64 hex characters (#208).
     InvalidWebhookHash = 6,
+    /// Returned when a label exceeds 128 bytes.
     LabelTooLong = 7,
+    /// Returned when the rules list exceeds the maximum allowed count.
     TooManyRules = 8,
+    /// Returned when a rule descriptor is not one of the accepted values.
     InvalidRuleDescriptor = 9,
+    /// Returned when registering an alert would exceed the per-owner active limit.
     OwnerAlertLimitExceeded = 10,
+    /// Returned when an alert ID is already present in an index (should not occur in normal use).
     DuplicateAlertId = 11,
     /// Returned when `confirm_webhook` is called but no rotation is pending.
     NoPendingWebhook = 12,
@@ -457,6 +471,7 @@ impl AlertRegistry {
     }
 
     /// Get the first admin address (kept for backward compatibility).
+    #[must_use]
     pub fn get_admin(env: Env) -> Address {
         Self::load_admins(&env)
             .and_then(|a| a.get(0))
@@ -540,6 +555,7 @@ impl AlertRegistry {
     }
 
     /// Return whether the contract is currently paused.
+    #[must_use]
     pub fn is_paused(env: Env) -> bool {
         env.storage()
             .instance()
@@ -548,6 +564,7 @@ impl AlertRegistry {
     }
 
     /// Get the configured per-owner active alert limit, or `0` if none is set.
+    #[must_use]
     pub fn get_per_owner_alert_limit(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -584,6 +601,7 @@ impl AlertRegistry {
 
     /// Return the configured `WatcherRegistry` contract address, or `None` if
     /// watcher-gating has not been enabled.
+    #[must_use]
     pub fn get_watcher_registry(env: Env) -> Option<Address> {
         env.storage()
             .instance()
@@ -1500,6 +1518,7 @@ impl AlertRegistry {
     /// watcher or the call returns [`ContractError::NotAWatcher`].
     ///
     /// Returns an empty vec if no alerts exist for `target_contract`.
+    #[must_use]
     pub fn get_alerts_for_contract(
         env: Env,
         querier: Address,
@@ -1515,6 +1534,7 @@ impl AlertRegistry {
     /// If a `WatcherRegistry` is configured, `querier` must be a registered
     /// watcher or the call returns [`ContractError::NotAWatcher`]. ID lists
     /// reveal the number and existence of alerts, so they are gated (#453).
+    #[must_use]
     pub fn get_alert_ids_for_contract(
         env: Env,
         querier: Address,
@@ -1540,6 +1560,7 @@ impl AlertRegistry {
     /// the configs. IDs whose storage entry is gone are skipped.
     ///
     /// Gated by the watcher registry when one is configured (#453).
+    #[must_use]
     pub fn get_alert_ids_by_owner(
         env: Env,
         querier: Address,
@@ -1585,6 +1606,7 @@ impl AlertRegistry {
     ///
     /// If a `WatcherRegistry` is configured, `querier` must be a registered
     /// watcher or the call returns [`ContractError::NotAWatcher`] (#452).
+    #[must_use]
     pub fn get_active_alerts_for_contract(
         env: Env,
         querier: Address,
@@ -1600,6 +1622,7 @@ impl AlertRegistry {
     /// `offset` and `limit` apply to the *active* alerts (after filtering);
     /// `limit` is clamped to [`MAX_BATCH_SIZE`].
     /// Gated by the watcher registry when one is configured (#452).
+    #[must_use]
     pub fn get_active_alerts_paginated(
         env: Env,
         querier: Address,
@@ -1655,6 +1678,7 @@ impl AlertRegistry {
     /// watcher or the call returns [`ContractError::NotAWatcher`].
     ///
     /// Returns an empty vec if `owner` has no registered alerts.
+    #[must_use]
     pub fn get_alerts_by_owner(
         env: Env,
         querier: Address,
@@ -1669,6 +1693,7 @@ impl AlertRegistry {
     ///
     /// If a `WatcherRegistry` is configured, `querier` must be a registered
     /// watcher or the call returns [`ContractError::NotAWatcher`].
+    #[must_use]
     pub fn get_contract_alerts_paginated(
         env: Env,
         querier: Address,
@@ -1685,6 +1710,7 @@ impl AlertRegistry {
     ///
     /// If a `WatcherRegistry` is configured, `querier` must be a registered
     /// watcher or the call returns [`ContractError::NotAWatcher`].
+    #[must_use]
     pub fn get_alerts_by_owner_paginated(
         env: Env,
         querier: Address,
@@ -1735,6 +1761,7 @@ impl AlertRegistry {
     /// Read the `active` flag of an alert without deserializing the full config.
     ///
     /// Returns `None` if the alert does not exist or has expired.
+    #[must_use]
     pub fn get_alert_active(env: Env, config_id: u64) -> Option<bool> {
         env.storage()
             .persistent()
@@ -2026,8 +2053,9 @@ impl AlertRegistry {
 
     /// Get the number of currently active (non-removed) alerts owned by `owner`.
     ///
-    /// Unlike [`get_alert_count`], this reflects removals and only counts
+    /// Unlike [`AlertRegistry::get_alert_count`], this reflects removals and only counts
     /// alerts whose storage entries are still live.
+    #[must_use]
     pub fn get_active_alert_count(env: Env, owner: Address) -> u32 {
         let ids = Self::owner_index(&env, &owner);
         let mut count: u32 = 0;
@@ -2042,9 +2070,10 @@ impl AlertRegistry {
 
     /// Return the alert counts for `owner` in a single call (#419).
     ///
-    /// * `total` is the global monotonic counter, identical to [`get_alert_count`].
+    /// * `total` is the global monotonic counter, identical to [`AlertRegistry::get_alert_count`].
     /// * `active` and `inactive` count the owner's live alerts (entries that have
     ///   not been removed or expired), split by their `active` flag.
+    #[must_use]
     pub fn get_alert_summary(env: Env, owner: Address) -> AlertSummary {
         let total = Self::get_alert_count(env.clone());
         let ids = Self::owner_index(&env, &owner);
