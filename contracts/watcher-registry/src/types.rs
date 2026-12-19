@@ -63,6 +63,23 @@ pub enum DataKey {
 
 // ── Data structures ──────────────────────────────────────────────────────────
 
+/// Statistics returned by [`WatcherRegistry::get_watcher_registry_stats`] (#656).
+///
+/// A single call that provides total, active, expired, and permanent watcher
+/// counts for monitoring dashboards and operators.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatcherStats {
+    /// Total number of registered watcher addresses.
+    pub total: u32,
+    /// Watchers with no expiry set, or whose expiry has not yet passed.
+    pub active: u32,
+    /// Watchers whose `expires_at` timestamp is in the past.
+    pub expired: u32,
+    /// Watchers with no expiry set (a subset of `active`).
+    pub permanent: u32,
+}
+
 /// Information associated with a registered watcher.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]

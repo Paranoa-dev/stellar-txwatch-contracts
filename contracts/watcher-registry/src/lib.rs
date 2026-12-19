@@ -65,6 +65,25 @@ pub enum DataKey {
     Watchers,
 }
 
+// ── Data types ────────────────────────────────────────────────────────────────
+
+/// Registry-wide statistics returned by [`WatcherRegistry::get_watcher_registry_stats`] (#656).
+///
+/// A single call that provides total, active, expired, and permanent watcher
+/// counts so operators avoid multiple round-trips.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WatcherStats {
+    /// Total number of registered watcher addresses.
+    pub total: u32,
+    /// Watchers with no expiry, or whose expiry timestamp has not yet passed.
+    pub active: u32,
+    /// Watchers whose `expires_at` timestamp is strictly in the past.
+    pub expired: u32,
+    /// Watchers with no expiry set at all (a subset of `active`).
+    pub permanent: u32,
+}
+
 // ── Contract ─────────────────────────────────────────────────────────────────
 
 /// On-chain registry for authorized watcher nodes.
@@ -732,6 +751,49 @@ impl WatcherRegistry {
     #[must_use]
     pub fn get_watcher_count(env: Env) -> u32 {
         storage::load_watcher_count(&env)
+    }
+
+    /// Return registry-wide watcher statistics in a single call (#656).
+    ///
+    /// Breaks down the registered watcher set into:
+    /// - `total`: every registered address regardless of expiry.
+    /// - `active`: watchers with no expiry, or whose expiry has not yet passed.
+    /// - `expired`: watchers whose `expires_at` timestamp is in the past.
+    /// - `permanent`: watchers with no expiry set (a subset of `active`).
+    ///
+    /// This is a read-only query and requires no authorization.
+    #[must_use]
+    pub fn get_watcher_registry_stats(env: Env) -> WatcherStats {
+        let watchers = Self::load_watchers(&env);
+        let expiries = Self::load_expiries(&env);
+        let now = env.ledger().timestamp();
+
+        let total = watchers.len();
+        let mut expired: u32 = 0;
+        let mut permanent: u32 = 0;
+
+        for i in 0..watchers.len() {
+            let watcher = watchers.get(i).unwrap();
+            match expiries.get(watcher) {
+                Some(exp) => {
+                    if now > exp {
+                        expired += 1;
+                    }
+                }
+                None => {
+                    permanent += 1;
+                }
+            }
+        }
+
+        let active = total.saturating_sub(expired);
+
+        WatcherStats {
+            total,
+            active,
+            expired,
+            permanent,
+        }
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────────
