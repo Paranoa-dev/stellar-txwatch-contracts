@@ -46,7 +46,7 @@ fn no_capacity_event_below_threshold() {
     let threshold = MAX_WATCHERS * CAPACITY_WARN_PERCENT / 100; // 80
 
     for _ in 0..threshold - 1 {
-        client.register_watcher(&admin, &Address::generate(&env), &None);
+        client.register_watcher(&admin, &Address::generate(&env), &None, &None);
     }
 
     assert_eq!(client.get_watcher_count(), threshold - 1);
@@ -65,12 +65,12 @@ fn capacity_event_emitted_at_threshold() {
 
     // Register one fewer than the threshold — no event yet.
     for _ in 0..threshold - 1 {
-        client.register_watcher(&admin, &Address::generate(&env), &None);
+        client.register_watcher(&admin, &Address::generate(&env), &None, &None);
     }
     assert!(last_capacity_event(&env).is_none());
 
     // Register the threshold-th watcher — event must fire.
-    client.register_watcher(&admin, &Address::generate(&env), &None);
+    client.register_watcher(&admin, &Address::generate(&env), &None, &None);
 
     assert_eq!(
         last_capacity_event(&env),

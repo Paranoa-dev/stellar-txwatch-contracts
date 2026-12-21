@@ -125,17 +125,6 @@ pub fn load_info(env: &Env, watcher: &Address) -> Option<WatcherInfo> {
     env.storage().persistent().get(&key)
 }
 
-/// Read a single watcher's expiry timestamp, if one is set.
-pub fn get_expiry(env: &Env, watcher: &Address) -> Option<u64> {
-    load_expiries(env).get(watcher.clone())
-}
-
-/// Drop every expiry entry (used by `clear_all_watchers`).
-pub fn clear_expiries(env: &Env) {
-    let empty: Map<Address, u64> = Map::new(env);
-    env.storage().instance().set(&DataKey::Expiries, &empty);
-}
-
 /// Persist a [`WatcherInfo`] record and extend its TTL.
 pub fn save_info(env: &Env, info: &WatcherInfo) {
     let key = DataKey::WatcherInfo(info.address.clone());
