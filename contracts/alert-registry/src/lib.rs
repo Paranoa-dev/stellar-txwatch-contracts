@@ -75,6 +75,78 @@ mod bump_next_id_tests;
 #[cfg(test)]
 mod contract_index_cleanup_tests;
 
+#[cfg(test)]
+mod activate_all_tests;
+
+#[cfg(test)]
+mod active_alerts_for_contract_tests;
+
+#[cfg(test)]
+mod active_count_tests;
+
+#[cfg(test)]
+mod alert_summary_tests;
+
+#[cfg(test)]
+mod batch_atomicity_tests;
+
+#[cfg(test)]
+mod batch_owner_limit_tests;
+
+#[cfg(test)]
+mod batch_tags_tests;
+
+#[cfg(test)]
+mod confirm_webhook_e2e_tests;
+
+#[cfg(test)]
+mod counter_overflow_tests;
+
+#[cfg(test)]
+mod datakey_unify_tests;
+
+#[cfg(test)]
+mod get_rules_registry_tests;
+
+#[cfg(test)]
+mod modified_since_tests;
+
+#[cfg(test)]
+mod next_id_ttl_tests;
+
+#[cfg(test)]
+mod paginated_removed_tests;
+
+#[cfg(test)]
+mod paused_register_alert_tests;
+
+#[cfg(test)]
+mod propose_webhook_tests;
+
+#[cfg(test)]
+mod removal_tests;
+
+#[cfg(test)]
+mod rule_search_tests;
+
+#[cfg(test)]
+mod set_paused_tests;
+
+#[cfg(test)]
+mod validate_input_tests;
+
+#[cfg(test)]
+mod validate_tags_tests;
+
+#[cfg(test)]
+mod validation_module_tests;
+
+#[cfg(test)]
+mod webhook_hash_fuzz_tests;
+
+#[cfg(test)]
+mod webhook_note_tests;
+
 // ── TTL constants ─────────────────────────────────────────────────────────────
 
 /// Default TTL applied to persistent storage entries on every write.
@@ -133,6 +205,15 @@ pub enum DataKey {
     OwnerIndex(Address),
     /// Stores the list of alert IDs watching a given contract address.
     ContractIndex(Address),
+    /// Stores the list of alert IDs whose rule list contains a given rule
+    /// descriptor, e.g. `rule:transfer` (#585).
+    RuleIndex(String),
+    /// Stores the list of alert IDs owned by `Address` and carrying a given
+    /// tag (#582).
+    TagIndex(Address, String),
+    /// Stores the number of alert IDs registered against a target contract,
+    /// maintained on register, removal and retarget (#584).
+    ContractAlertCount(Address),
     /// Monotonic counter used to generate unique alert IDs (instance storage).
     NextId,
     /// Admin set (instance storage). Legacy single-`Address` values are migrated on read.
@@ -660,6 +741,10 @@ impl AlertRegistry {
         write_persistent(&env, &DataKey::AlertActive(id), &true);
         Self::push_owner_index(&env, &owner, id)?;
         Self::push_contract_index(&env, &target_contract, id)?;
+        // Maintain the secondary indexes backing search_alerts_by_rule (#585)
+        // and get_alerts_by_tag (#582).
+        Self::index_rules(&env, &config.rules, id)?;
+        Self::index_tags(&env, &owner, config.tags.as_ref(), id)?;
 
         env.events().publish(
             (symbol_short!("alert"), symbol_short!("register")),
@@ -758,13 +843,17 @@ impl AlertRegistry {
                 updated_at: now,
                 active: true,
                 pending_webhook_hash: None,
-                tags: None,
+                // #428/#582: batch entries keep the tags they were validated
+                // with, so the per-(owner, tag) index covers them too.
+                tags: input.tags,
                 note: None,
             };
             write_persistent(&env, &DataKey::Alert(id), &config);
             write_persistent(&env, &DataKey::AlertActive(id), &true);
             Self::push_owner_index(&env, &caller, id)?;
             Self::push_contract_index(&env, &input.target_contract, id)?;
+            Self::index_rules(&env, &config.rules, id)?;
+            Self::index_tags(&env, &caller, config.tags.as_ref(), id)?;
             env.events().publish(
                 (symbol_short!("alert"), symbol_short!("register")),
                 (id, caller.clone(), input.target_contract),
@@ -845,6 +934,9 @@ impl AlertRegistry {
         Self::assert_owner(&config, &caller)?;
         Self::validate_rules(&env, &rules)?;
 
+        // The rule index is keyed by descriptor, so a rules change must move
+        // the ID between index entries (#585).
+        let old_rules = config.rules.clone();
         config.rules = rules;
         config.active = active;
         config.updated_at = env.ledger().timestamp();
@@ -852,6 +944,8 @@ impl AlertRegistry {
         write_persistent(&env, &DataKey::Alert(config_id), &config);
         // Keep the cheap AlertActive flag in sync with the full config.
         write_persistent(&env, &DataKey::AlertActive(config_id), &active);
+        Self::unindex_rules(&env, &old_rules, config_id);
+        Self::index_rules(&env, &config.rules, config_id)?;
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::OwnerIndex(config.owner.clone()), DEFAULT_TTL, DEFAULT_TTL);
@@ -1288,6 +1382,29 @@ impl AlertRegistry {
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::ContractIndex(config.target_contract.clone()), effective_ttl, effective_ttl);
+        // Renewal must also keep the secondary index entries of this alert
+        // alive, otherwise the alert outlives the indexes that describe it
+        // (#582, #584, #585).
+        for rule in config.rules.iter() {
+            let key = DataKey::RuleIndex(rule.clone());
+            if env.storage().persistent().has(&key) {
+                env.storage().persistent().extend_ttl(&key, effective_ttl, effective_ttl);
+            }
+        }
+        if let Some(tags) = config.tags.as_ref() {
+            for tag in tags.iter() {
+                let key = DataKey::TagIndex(config.owner.clone(), tag.clone());
+                if env.storage().persistent().has(&key) {
+                    env.storage().persistent().extend_ttl(&key, effective_ttl, effective_ttl);
+                }
+            }
+        }
+        let count_key = DataKey::ContractAlertCount(config.target_contract.clone());
+        if env.storage().persistent().has(&count_key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&count_key, effective_ttl, effective_ttl);
+        }
         // Also extend the global ID counter (issue #212).  NextId must not
         // expire independently of the alert entries it produced — if it did,
         // the next registration would restart from 0 and collide with live IDs.
@@ -1551,6 +1668,29 @@ impl AlertRegistry {
         Self::live_ids(&env, &ids).len()
     }
 
+    /// Return the number of alerts registered against `target_contract` (#584).
+    ///
+    /// Backed by a dedicated persistent counter (`DataKey::ContractAlertCount`)
+    /// that is maintained whenever the `DataKey::ContractIndex` vec changes —
+    /// on `register_alert`, `batch_register_alerts`, `remove_alert`,
+    /// `remove_alert_by_admin` and `update_target_contract`. The read therefore
+    /// deserializes one `u32` instead of the whole contract index vec, which is
+    /// what dashboards polling a busy contract need.
+    ///
+    /// The counter follows registrations and removals, not TTL expiry: an alert
+    /// that has expired without being removed still counts. Use
+    /// [`AlertRegistry::get_alert_count_for_contract`] when expired entries
+    /// must be excluded.
+    ///
+    /// Read-only, no auth.
+    #[must_use]
+    pub fn get_contract_alert_count(env: Env, target_contract: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ContractAlertCount(target_contract))
+            .unwrap_or(0u32)
+    }
+
     /// Return the IDs of live alerts owned by `owner` without deserializing
     /// the configs. IDs whose storage entry is gone are skipped.
     ///
@@ -1563,6 +1703,35 @@ impl AlertRegistry {
     ) -> Result<Vec<u64>, ContractError> {
         Self::assert_watcher_if_configured(&env, &querier)?;
         let ids = Self::owner_index(&env, &owner);
+        Ok(Self::live_ids(&env, &ids))
+    }
+
+    /// Return the IDs of live alerts owned by `owner` and carrying `tag` (#582).
+    ///
+    /// Backed by a persistent per-(owner, tag) index (`DataKey::TagIndex`)
+    /// maintained on `register_alert`, `batch_register_alerts`, `update_tags`,
+    /// `remove_alert`, `remove_alert_by_admin` and `transfer_alert_ownership`,
+    /// so the query is one index read instead of scanning the owner's alerts
+    /// and filtering tags client-side.
+    ///
+    /// Returns IDs rather than full configs to keep the response small; resolve
+    /// them with [`AlertRegistry::get_alert`]. IDs whose storage entry has
+    /// expired are skipped.
+    ///
+    /// Gated by the watcher registry when one is configured (#453).
+    ///
+    /// # Errors
+    /// [`ContractError::NotAWatcher`] when a watcher registry is configured and
+    /// `caller` is not a registered watcher.
+    #[must_use]
+    pub fn get_alerts_by_tag(
+        env: Env,
+        caller: Address,
+        owner: Address,
+        tag: String,
+    ) -> Result<Vec<u64>, ContractError> {
+        Self::assert_watcher_if_configured(&env, &caller)?;
+        let ids = Self::tag_index(&env, &owner, &tag);
         Ok(Self::live_ids(&env, &ids))
     }
 
@@ -1665,6 +1834,31 @@ impl AlertRegistry {
             id += 1;
         }
         out
+    }
+
+    /// Return one page of the alert IDs whose rule list contains `rule` (#585).
+    ///
+    /// Unlike [`AlertRegistry::get_alerts_by_rule`], which linearly scans every
+    /// allocated ID and returns full configs capped at [`MAX_BATCH_SIZE`],
+    /// this reads the persistent `DataKey::RuleIndex` vec maintained on
+    /// register, rule update and removal. One index read replaces a
+    /// whole-registry scan, and IDs (not configs) keep the response small.
+    ///
+    /// `offset` and `limit` address the list of *live* IDs: an ID whose alert
+    /// entry has expired or been removed is skipped and never occupies a slot
+    /// in a page. Results cover every owner and every target contract. `limit`
+    /// is clamped to [`MAX_BATCH_SIZE`]; an `offset` at or past the end returns
+    /// an empty vec. Read-only, no auth.
+    #[must_use]
+    pub fn search_alerts_by_rule(env: Env, rule: String, offset: u32, limit: u32) -> Vec<u64> {
+        let effective_limit = limit.min(MAX_BATCH_SIZE);
+        let live = Self::live_ids(&env, &Self::rule_index(&env, &rule));
+        let end = offset.saturating_add(effective_limit).min(live.len());
+        let mut page: Vec<u64> = Vec::new(&env);
+        for i in offset..end {
+            page.push_back(live.get(i).unwrap());
+        }
+        page
     }
 
     /// Retrieve all alert configs owned by a given address.
@@ -1945,9 +2139,14 @@ impl AlertRegistry {
             .ok_or(ContractError::AlertNotFound)?;
         Self::assert_owner(&config, &caller)?;
         Self::validate_tags(&tags)?;
+
+        // Tag changes rewrite the per-(owner, tag) index entries (#582).
+        let old_tags = config.tags.clone();
         config.tags = tags;
         config.updated_at = env.ledger().timestamp();
         write_persistent(&env, &DataKey::Alert(config_id), &config);
+        Self::unindex_tags(&env, &config.owner, old_tags.as_ref(), config_id);
+        Self::index_tags(&env, &config.owner, config.tags.as_ref(), config_id)?;
         env.events().publish(
             (symbol_short!("alert"), symbol_short!("tags")),
             (config_id, caller),
@@ -1957,39 +2156,48 @@ impl AlertRegistry {
 
     /// Transfer ownership of an alert to `new_owner`.
     ///
-    /// Requires auth from `owner`, who must be the current owner. The new
-    /// owner's per-owner alert limit is checked first. Updates both owner
-    /// indexes and sets `updated_at`.
+    /// Requires auth from **both** the current owner (`caller`) and the new
+    /// owner. The second signature prevents griefing: without it, an owner
+    /// could push an alert into a third party's owner index, making that
+    /// party count towards its per-owner alert limit (#583).
     ///
-    /// Emits `("alert", "transfer")` with data `(config_id, owner, new_owner)`.
+    /// The new owner's per-owner alert limit is checked first. Updates both
+    /// owner indexes, migrates the per-(owner, tag) index entries and sets
+    /// `updated_at`. The rule index and the per-contract alert counter are
+    /// keyed by rule and target contract respectively, so neither changes here.
+    ///
+    /// Emits `("alert", "transfer")` with data `(config_id, caller, new_owner)`.
     pub fn transfer_alert_ownership(
         env: Env,
-        owner: Address,
+        caller: Address,
         config_id: u64,
         new_owner: Address,
     ) -> Result<(), ContractError> {
-        owner.require_auth();
+        caller.require_auth();
+        new_owner.require_auth();
         Self::assert_not_paused(&env)?;
         let mut config: AlertConfig = env
             .storage()
             .persistent()
             .get(&DataKey::Alert(config_id))
             .ok_or(ContractError::AlertNotFound)?;
-        Self::assert_owner(&config, &owner)?;
-        if new_owner == owner {
+        Self::assert_owner(&config, &caller)?;
+        if new_owner == caller {
             return Ok(());
         }
         Self::assert_per_owner_limit(&env, &new_owner)?;
 
-        Self::remove_from_owner_index(&env, &owner, config_id);
+        Self::remove_from_owner_index(&env, &caller, config_id);
         Self::push_owner_index(&env, &new_owner, config_id)?;
+        Self::unindex_tags(&env, &caller, config.tags.as_ref(), config_id);
+        Self::index_tags(&env, &new_owner, config.tags.as_ref(), config_id)?;
 
         config.owner = new_owner.clone();
         config.updated_at = env.ledger().timestamp();
         write_persistent(&env, &DataKey::Alert(config_id), &config);
         env.events().publish(
             (symbol_short!("alert"), symbol_short!("transfer")),
-            (config_id, owner, new_owner),
+            (config_id, caller, new_owner),
         );
         Ok(())
     }
@@ -2436,6 +2644,10 @@ impl AlertRegistry {
         Self::remove_from_owner_index(env, &config.owner, config_id);
         Self::remove_from_contract_index(env, &config.target_contract, config_id);
 
+        // Drop the secondary index entries for this alert (#582, #585).
+        Self::unindex_rules(env, &config.rules, config_id);
+        Self::unindex_tags(env, &config.owner, config.tags.as_ref(), config_id);
+
         match removal {
             Removal::ByOwner => env.events().publish(
                 (symbol_short!("alert"), symbol_short!("remove")),
@@ -2501,6 +2713,10 @@ impl AlertRegistry {
     }
 
     /// Append `id` to the contract's index and persist it with a refreshed TTL.
+    ///
+    /// Also increments the per-contract alert counter so
+    /// [`AlertRegistry::get_contract_alert_count`] stays in step with the index
+    /// without a full vec read (#584).
     fn push_contract_index(env: &Env, target: &Address, id: u64) -> Result<(), ContractError> {
         let mut ids = Self::contract_index(env, target);
         for i in 0..ids.len() {
@@ -2510,6 +2726,7 @@ impl AlertRegistry {
         }
         ids.push_back(id);
         write_persistent(&env, &DataKey::ContractIndex(target.clone()), &ids);
+        Self::increment_contract_alert_count(env, target);
         Ok(())
     }
 
@@ -2534,13 +2751,20 @@ impl AlertRegistry {
     }
 
     /// Remove `id` from the contract's index and persist the updated list.
+    ///
+    /// Decrements the per-contract alert counter only when the ID was actually
+    /// present, so repeated or stale removals cannot drive the count negative
+    /// (#584).
     fn remove_from_contract_index(env: &Env, target: &Address, id: u64) {
         let ids = Self::contract_index(env, target);
         let mut updated: Vec<u64> = vec![env];
+        let mut removed = false;
         for i in 0..ids.len() {
             let v = ids.get(i).unwrap();
             if v != id {
                 updated.push_back(v);
+            } else {
+                removed = true;
             }
         }
         // #203: delete the key instead of writing an empty vec to avoid storage leaks.
@@ -2550,6 +2774,171 @@ impl AlertRegistry {
                 .remove(&DataKey::ContractIndex(target.clone()));
         } else {
             write_persistent(&env, &DataKey::ContractIndex(target.clone()), &updated);
+        }
+        if removed {
+            Self::decrement_contract_alert_count(env, target);
+        }
+    }
+
+    /// Load the list of alert IDs whose rule list contains `rule`, or an empty
+    /// vec (#585).
+    fn rule_index(env: &Env, rule: &String) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RuleIndex(rule.clone()))
+            .unwrap_or_else(|| vec![env])
+    }
+
+    /// Load the list of alert IDs owned by `owner` and carrying `tag`, or an
+    /// empty vec (#582).
+    fn tag_index(env: &Env, owner: &Address, tag: &String) -> Vec<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TagIndex(owner.clone(), tag.clone()))
+            .unwrap_or_else(|| vec![env])
+    }
+
+    /// Append `id` to the rule index for `rule` and persist it with a refreshed
+    /// TTL (#585).
+    fn push_rule_index(env: &Env, rule: &String, id: u64) -> Result<(), ContractError> {
+        let mut ids = Self::rule_index(env, rule);
+        for i in 0..ids.len() {
+            if ids.get(i).unwrap() == id {
+                return Err(ContractError::DuplicateAlertId);
+            }
+        }
+        ids.push_back(id);
+        write_persistent(&env, &DataKey::RuleIndex(rule.clone()), &ids);
+        Ok(())
+    }
+
+    /// Append `id` to the tag index for `(owner, tag)` and persist it with a
+    /// refreshed TTL (#582).
+    fn push_tag_index(
+        env: &Env,
+        owner: &Address,
+        tag: &String,
+        id: u64,
+    ) -> Result<(), ContractError> {
+        let mut ids = Self::tag_index(env, owner, tag);
+        for i in 0..ids.len() {
+            if ids.get(i).unwrap() == id {
+                return Err(ContractError::DuplicateAlertId);
+            }
+        }
+        ids.push_back(id);
+        write_persistent(&env, &DataKey::TagIndex(owner.clone(), tag.clone()), &ids);
+        Ok(())
+    }
+
+    /// Remove `id` from the rule index for `rule` and persist the updated list.
+    fn remove_from_rule_index(env: &Env, rule: &String, id: u64) {
+        let ids = Self::rule_index(env, rule);
+        let mut updated: Vec<u64> = vec![env];
+        for i in 0..ids.len() {
+            let v = ids.get(i).unwrap();
+            if v != id {
+                updated.push_back(v);
+            }
+        }
+        // Delete the key instead of writing an empty vec to avoid storage leaks (#203).
+        if updated.is_empty() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::RuleIndex(rule.clone()));
+        } else {
+            write_persistent(&env, &DataKey::RuleIndex(rule.clone()), &updated);
+        }
+    }
+
+    /// Remove `id` from the tag index for `(owner, tag)` and persist the
+    /// updated list.
+    fn remove_from_tag_index(env: &Env, owner: &Address, tag: &String, id: u64) {
+        let ids = Self::tag_index(env, owner, tag);
+        let mut updated: Vec<u64> = vec![env];
+        for i in 0..ids.len() {
+            let v = ids.get(i).unwrap();
+            if v != id {
+                updated.push_back(v);
+            }
+        }
+        if updated.is_empty() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::TagIndex(owner.clone(), tag.clone()));
+        } else {
+            write_persistent(&env, &DataKey::TagIndex(owner.clone(), tag.clone()), &updated);
+        }
+    }
+
+    /// Add `id` to the rule index of every descriptor in `rules` (#585).
+    fn index_rules(env: &Env, rules: &Vec<String>, id: u64) -> Result<(), ContractError> {
+        for rule in rules.iter() {
+            Self::push_rule_index(env, rule, id)?;
+        }
+        Ok(())
+    }
+
+    /// Remove `id` from the rule index of every descriptor in `rules` (#585).
+    fn unindex_rules(env: &Env, rules: &Vec<String>, id: u64) {
+        for rule in rules.iter() {
+            Self::remove_from_rule_index(env, rule, id);
+        }
+    }
+
+    /// Add `id` to the tag index of every tag carried by an alert (#582).
+    fn index_tags(
+        env: &Env,
+        owner: &Address,
+        tags: Option<&Vec<String>>,
+        id: u64,
+    ) -> Result<(), ContractError> {
+        if let Some(tags) = tags {
+            for tag in tags.iter() {
+                Self::push_tag_index(env, owner, tag, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove `id` from the tag index of every tag carried by an alert (#582).
+    fn unindex_tags(env: &Env, owner: &Address, tags: Option<&Vec<String>>, id: u64) {
+        if let Some(tags) = tags {
+            for tag in tags.iter() {
+                Self::remove_from_tag_index(env, owner, tag, id);
+            }
+        }
+    }
+
+    /// Increment the per-contract alert counter (#584).
+    fn increment_contract_alert_count(env: &Env, target: &Address) {
+        let current: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContractAlertCount(target.clone()))
+            .unwrap_or(0u32);
+        write_persistent(
+            env,
+            &DataKey::ContractAlertCount(target.clone()),
+            &(current.saturating_add(1)),
+        );
+    }
+
+    /// Decrement the per-contract alert counter, deleting it at zero so the
+    /// key does not leak storage (#203, #584).
+    fn decrement_contract_alert_count(env: &Env, target: &Address) {
+        let current: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContractAlertCount(target.clone()))
+            .unwrap_or(0u32);
+        let updated = current.saturating_sub(1);
+        if updated == 0 {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ContractAlertCount(target.clone()));
+        } else {
+            write_persistent(env, &DataKey::ContractAlertCount(target.clone()), &updated);
         }
     }
 
