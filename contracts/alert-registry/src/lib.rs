@@ -7,7 +7,7 @@
 //!
 //! See [`AlertRegistry`] for the main contract documentation.
 use soroban_sdk::{
-    contract, contractimpl, contracttype, contracterror, panic_with_error, symbol_short, vec, Address, Env, IntoVal, String, TryFromVal, Val, Vec,
+    contract, contractimpl, contracttype, contracterror, panic_with_error, symbol_short, vec, Address, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
 };
 
 // ── Storage keys ────────────────────────────────────────────────────────────
@@ -74,6 +74,15 @@ mod bump_next_id_tests;
 
 #[cfg(test)]
 mod contract_index_cleanup_tests;
+
+#[cfg(test)]
+mod emergency_pause_all_tests;
+
+#[cfg(test)]
+mod alert_summary_for_contract_tests;
+
+#[cfg(test)]
+mod bulk_renew_ttl_for_owner_tests;
 
 // ── TTL constants ─────────────────────────────────────────────────────────────
 
@@ -556,6 +565,66 @@ impl AlertRegistry {
             .instance()
             .get(&DataKey::Paused)
             .unwrap_or(false)
+    }
+
+    /// Circuit-breaker shortcut: pause the contract and deactivate every stored
+    /// alert in a single admin call (#579).
+    ///
+    /// During a security incident the admin would otherwise need to call
+    /// `set_paused(true)` and then individually pause each active alert.
+    /// `emergency_pause_all` performs both steps atomically:
+    /// 1. Sets the `Paused` flag to `true`.
+    /// 2. Iterates every alert ID from `0` to the current `NextId` counter and
+    ///    sets `active = false` on every live alert.
+    ///
+    /// # Auth
+    /// Admin-only.
+    ///
+    /// # Returns
+    /// The number of alerts that were deactivated.
+    ///
+    /// # Events
+    /// Emits a single `("admin", "emergency_pause")` event with data
+    /// `(admin: Address, count: u32)` where `count` is the number of
+    /// deactivated alerts.
+    pub fn emergency_pause_all(env: Env, admin: Address) -> Result<u32, ContractError> {
+        admin.require_auth();
+        Self::assert_admin(&env, &admin)?;
+
+        // Set the paused flag (deliberately no assert_not_paused — mirrors set_paused).
+        env.storage().instance().set(&DataKey::Paused, &true);
+
+        // Deactivate every live alert.
+        let total: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextId)
+            .unwrap_or(0u64);
+
+        let mut deactivated: u32 = 0;
+        for id in 0..total {
+            if let Some(mut cfg) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, AlertConfig>(&DataKey::Alert(id))
+            {
+                if cfg.active {
+                    cfg.active = false;
+                    cfg.updated_at = env.ledger().timestamp();
+                    write_persistent(&env, &DataKey::Alert(id), &cfg);
+                    write_persistent(&env, &DataKey::AlertActive(id), &false);
+                    deactivated += 1;
+                }
+            }
+        }
+
+        env.events().publish(
+            (symbol_short!("admin"), Symbol::new(&env, "emergency_pause")),
+            (admin, deactivated),
+        );
+
+        Self::record_admin_action(&env);
+        Ok(deactivated)
     }
 
     /// Get the configured per-owner active alert limit, or `0` if none is set.
@@ -1507,6 +1576,74 @@ impl AlertRegistry {
         Ok(renewed)
     }
 
+    /// Batch TTL extension scoped to a single owner (#578).
+    ///
+    /// Owners with many alerts must call [`bump_alert`] once per alert to
+    /// prevent expiry. `bulk_renew_ttl` reduces transaction count and fees by
+    /// renewing up to [`MAX_BATCH_SIZE`] alerts in one call.
+    ///
+    /// IDs that do not exist or are not owned by `caller` are silently skipped
+    /// without error; the return value is the count of alerts that were
+    /// successfully renewed.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `caller`.
+    ///
+    /// # Arguments
+    /// * `caller`  — Address performing the renewal; only alerts owned by this
+    ///   address are renewed.
+    /// * `ids`     — IDs of the alerts to renew.  Must not exceed
+    ///   [`MAX_BATCH_SIZE`].
+    /// * `new_ttl` — Desired TTL in ledgers, clamped to [`MAX_TTL`].
+    ///
+    /// # Returns
+    /// The number of alerts that were successfully renewed.
+    ///
+    /// # Errors
+    /// [`ContractError::BatchTooLarge`] if `ids.len() > MAX_BATCH_SIZE`;
+    /// [`ContractError::ContractPaused`] while paused.
+    ///
+    /// # Events
+    /// Emits `(Symbol("alert"), Symbol("bump"))` with data `(id: u64, ttl: u32)`
+    /// for each alert successfully renewed.
+    pub fn bulk_renew_ttl_for_owner(
+        env: Env,
+        caller: Address,
+        ids: Vec<u64>,
+        new_ttl: u32,
+    ) -> Result<u32, ContractError> {
+        caller.require_auth();
+        Self::assert_not_paused(&env)?;
+
+        if ids.len() > MAX_BATCH_SIZE {
+            return Err(ContractError::BatchTooLarge);
+        }
+
+        let effective_ttl = new_ttl.min(MAX_TTL);
+        let mut renewed: u32 = 0;
+
+        for i in 0..ids.len() {
+            let id = ids.get(i).unwrap();
+            let config: Option<AlertConfig> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Alert(id));
+            if let Some(config) = config {
+                // Skip IDs not owned by caller.
+                if config.owner != caller {
+                    continue;
+                }
+                Self::extend_alert_entries(&env, &config, id, effective_ttl);
+                env.events().publish(
+                    (symbol_short!("alert"), symbol_short!("bump")),
+                    (id, effective_ttl),
+                );
+                renewed += 1;
+            }
+        }
+        Ok(renewed)
+    }
+
     /// Retrieve all alert configs that watch a given contract address.
     ///
     /// If a `WatcherRegistry` is configured, `querier` must be a registered
@@ -2072,6 +2209,42 @@ impl AlertRegistry {
     pub fn get_alert_summary(env: Env, owner: Address) -> AlertSummary {
         let total = Self::get_alert_count(env.clone());
         let ids = Self::owner_index(&env, &owner);
+        let mut active: u32 = 0;
+        let mut inactive: u32 = 0;
+        for i in 0..ids.len() {
+            let id = ids.get(i).unwrap();
+            if let Some(config) = env
+                .storage()
+                .persistent()
+                .get::<_, AlertConfig>(&DataKey::Alert(id))
+            {
+                if config.active {
+                    active += 1;
+                } else {
+                    inactive += 1;
+                }
+            }
+        }
+        AlertSummary {
+            total,
+            active,
+            inactive,
+        }
+    }
+
+    /// Return active/inactive alert counts for `target_contract` in one call (#580).
+    ///
+    /// Dashboard UIs need per-contract alert statistics without loading full
+    /// [`AlertConfig`] payloads. This function reuses [`AlertSummary`]:
+    /// * `total` is the global monotonic counter (same as [`get_alert_count`]).
+    /// * `active` counts live alerts watching `target_contract` with `active == true`.
+    /// * `inactive` counts live alerts watching `target_contract` with `active == false`.
+    ///
+    /// Read-only, no auth required.
+    #[must_use]
+    pub fn get_alert_summary_for_contract(env: Env, target_contract: Address) -> AlertSummary {
+        let total = Self::get_alert_count(env.clone());
+        let ids = Self::contract_index(&env, &target_contract);
         let mut active: u32 = 0;
         let mut inactive: u32 = 0;
         for i in 0..ids.len() {
