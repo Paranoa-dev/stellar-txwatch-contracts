@@ -33,6 +33,15 @@ export interface Client {
     admin,
     watcher,
     expires_at,
+  }: {
+    admin: string;
+    watcher: string;
+    expires_at?: bigint;
+  }): Promise<void>;
+  register_watcher_with_label({
+    admin,
+    watcher,
+    expires_at,
     label,
   }: {
     admin: string;
@@ -113,6 +122,22 @@ export class WatcherRegistryClient implements Client {
     admin,
     watcher,
     expires_at,
+  }: {
+    admin: string;
+    watcher: string;
+    expires_at?: bigint;
+  }): Promise<void> {
+    await this.contract.call('register_watcher', {
+      admin,
+      watcher,
+      expires_at: expires_at ?? null,
+    });
+  }
+
+  async register_watcher_with_label({
+    admin,
+    watcher,
+    expires_at,
     label,
   }: {
     admin: string;
@@ -120,7 +145,7 @@ export class WatcherRegistryClient implements Client {
     expires_at?: bigint;
     label?: string;
   }): Promise<void> {
-    await this.contract.call('register_watcher', {
+    await this.contract.call('register_watcher_with_label', {
       admin,
       watcher,
       expires_at: expires_at ?? null,

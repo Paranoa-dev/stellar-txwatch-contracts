@@ -223,3 +223,45 @@ fn returns_first_error_when_several_inputs_are_bad() {
     );
     assert_eq!(result, Err(Ok(ContractError::InvalidWebhookHash)));
 }
+
+#[test]
+fn works_while_paused() {
+    // #560: dry-run must not be blocked by the pause flag.
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let target = Address::generate(&env);
+    client.initialize(&admin);
+    client.set_paused(&admin, &true);
+
+    let result = client.try_validate_alert_input(
+        &owner,
+        &target,
+        &s(&env, "alert"),
+        &s(&env, HASH),
+        &vec![&env, s(&env, "rule:transfer")],
+        &None,
+    );
+    assert_eq!(result, Ok(Ok(())));
+
+    // Invalid inputs still surface their validation errors while paused.
+    let bad_hash = client.try_validate_alert_input(
+        &owner,
+        &target,
+        &s(&env, "alert"),
+        &s(&env, "short"),
+        &vec![&env, s(&env, "rule:transfer")],
+        &None,
+    );
+    assert_eq!(bad_hash, Err(Ok(ContractError::InvalidWebhookHash)));
+
+    let bad_rule = client.try_validate_alert_input(
+        &owner,
+        &target,
+        &s(&env, "alert"),
+        &s(&env, HASH),
+        &vec![&env, s(&env, "rule:bogus")],
+        &None,
+    );
+    assert_eq!(bad_rule, Err(Ok(ContractError::InvalidRuleDescriptor)));
+}
