@@ -2034,7 +2034,7 @@ impl AlertRegistry {
     }
 
     /// Return all alert configs whose `updated_at` timestamp is greater than or
-    /// equal to `since`.
+    /// equal to `since` (#575).
     ///
     /// This enables efficient **incremental sync** for watcher nodes: on each
     /// polling cycle a watcher passes the ledger timestamp of its last sync and
@@ -2042,6 +2042,8 @@ impl AlertRegistry {
     /// rather than fetching the entire registry.
     ///
     /// # Arguments
+    /// * `caller` - The querying watcher address. When a `WatcherRegistry` is
+    ///   configured, this must be a registered watcher.
     /// * `since` - Ledger timestamp (inclusive lower bound). Pass `0` to
     ///   retrieve every alert that is currently stored.
     ///
@@ -2050,13 +2052,24 @@ impl AlertRegistry {
     /// `updated_at >= since`. Alerts that have been removed (and whose storage
     /// entry has therefore expired) are silently omitted.
     ///
+    /// # Errors
+    /// [`ContractError::NotAWatcher`] when a `WatcherRegistry` is configured
+    /// and `caller` is not a registered watcher.
+    ///
     /// # Note
     /// The function scans all IDs from `0` up to the current `NEXT_ID`
     /// counter. This is acceptable for the expected registry sizes on Soroban
     /// and avoids the need for a separate timestamp index. For very large
-    /// registries consider combining this with the paginated variants.
+    /// registries a pagination variant (`_paginated`) should be added as a
+    /// follow-up.
     #[must_use]
-    pub fn get_alerts_modified_since(env: Env, since: u64) -> Vec<AlertConfig> {
+    pub fn get_alerts_modified_since(
+        env: Env,
+        caller: Address,
+        since: u64,
+    ) -> Result<Vec<AlertConfig>, ContractError> {
+        Self::assert_watcher_if_configured(&env, &caller)?;
+
         let total: u64 = env
             .storage()
             .instance()
@@ -2075,7 +2088,7 @@ impl AlertRegistry {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Replace the tags of an alert (owner only). Pass `None` to clear.
@@ -3996,6 +4009,7 @@ mod tests {
     fn test_get_active_alerts_for_contract_filters_inactive() {
         let (env, client) = setup();
         let owner = Address::generate(&env);
+        let querier = Address::generate(&env);
         let target = Address::generate(&env);
 
         let id1 = client.register_alert(
@@ -4018,10 +4032,10 @@ mod tests {
         // Deactivate the second alert
         client.update_alert(&owner, &_id2, &vec![&env, str(&env, "rule:mint")], &false);
 
-        let all = client.get_alerts_for_contract(&owner, &target);
+        let all = client.get_alerts_for_contract(&querier, &target);
         assert_eq!(all.len(), 2);
 
-        let active = client.get_active_alerts_for_contract(&target, &target).unwrap();
+        let active = client.get_active_alerts_for_contract(&querier, &target).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active.get(0).unwrap().label, str(&env, "Active"));
         let _ = id1;
@@ -4032,6 +4046,7 @@ mod tests {
     fn test_get_active_alerts_for_contract_all_inactive() {
         let (env, client) = setup();
         let owner = Address::generate(&env);
+        let querier = Address::generate(&env);
         let target = Address::generate(&env);
 
         let id = client.register_alert(
@@ -4045,7 +4060,7 @@ mod tests {
 
         client.update_alert(&owner, &id, &vec![&env, str(&env, "rule:transfer")], &false);
 
-        let active = client.get_active_alerts_for_contract(&target, &target).unwrap();
+        let active = client.get_active_alerts_for_contract(&querier, &target).unwrap();
         assert_eq!(active.len(), 0);
     }
 
@@ -4053,8 +4068,9 @@ mod tests {
     #[test]
     fn test_get_active_alerts_for_contract_empty() {
         let (env, client) = setup();
+        let querier = Address::generate(&env);
         let target = Address::generate(&env);
-        assert_eq!(client.get_active_alerts_for_contract(&target).len(), 0);
+        assert_eq!(client.get_active_alerts_for_contract(&querier, &target).unwrap().len(), 0);
     }
 
     // 26. get_active_alerts_for_contract — all active alerts are returned
@@ -4062,6 +4078,7 @@ mod tests {
     fn test_get_active_alerts_for_contract_all_active() {
         let (env, client) = setup();
         let owner = Address::generate(&env);
+        let querier = Address::generate(&env);
         let target = Address::generate(&env);
 
         client.register_alert(
@@ -4081,7 +4098,7 @@ mod tests {
             &None,
         );
 
-        let active = client.get_active_alerts_for_contract(&target, &target).unwrap();
+        let active = client.get_active_alerts_for_contract(&querier, &target).unwrap();
         assert_eq!(active.len(), 2);
     }
 
@@ -4136,13 +4153,14 @@ mod tests {
     #[test]
     fn test_get_alerts_modified_since_zero_returns_all() {
         let (env, client) = setup();
+        let caller = Address::generate(&env);
         let owner = Address::generate(&env);
         let target = Address::generate(&env);
 
         client.register_alert(&owner, &target, &str(&env, "A"), &hash64(&env), &vec![&env, str(&env, "rule:transfer")], &None);
         client.register_alert(&owner, &target, &str(&env, "B"), &hash64(&env), &vec![&env, str(&env, "rule:transfer")], &None);
 
-        let results = client.get_alerts_modified_since(&0u64);
+        let results = client.get_alerts_modified_since(&caller, &0u64).unwrap();
         assert_eq!(results.len(), 2);
     }
 
@@ -4151,6 +4169,7 @@ mod tests {
     #[test]
     fn test_get_alerts_modified_since_agrees_with_alert_count() {
         let (env, client) = setup();
+        let caller = Address::generate(&env);
         let owner = Address::generate(&env);
         let target = Address::generate(&env);
 
@@ -4159,14 +4178,15 @@ mod tests {
         }
 
         assert_eq!(client.get_alert_count(), 3);
-        assert_eq!(client.get_alerts_modified_since(&0u64).len(), 3);
+        assert_eq!(client.get_alerts_modified_since(&caller, &0u64).unwrap().len(), 3);
     }
 
     // 19. Returns empty vec when no alerts exist
     #[test]
     fn test_get_alerts_modified_since_empty_registry() {
-        let (_env, client) = setup();
-        let results = client.get_alerts_modified_since(&0u64);
+        let (env, client) = setup();
+        let caller = Address::generate(&env);
+        let results = client.get_alerts_modified_since(&caller, &0u64).unwrap();
         assert_eq!(results.len(), 0);
     }
 
@@ -4174,6 +4194,7 @@ mod tests {
     #[test]
     fn test_get_alerts_modified_since_filters_old_alerts() {
         let (env, client) = setup();
+        let caller = Address::generate(&env);
         let owner = Address::generate(&env);
         let target = Address::generate(&env);
 
@@ -4186,7 +4207,7 @@ mod tests {
         let _id2 = client.register_alert(&owner, &target, &str(&env, "New"), &hash64(&env), &vec![&env, str(&env, "rule:transfer")], &None);
 
         // Query with since = 1000 — should only return the second alert
-        let results = client.get_alerts_modified_since(&1000u64);
+        let results = client.get_alerts_modified_since(&caller, &1000u64).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results.get(0).unwrap().label, str(&env, "New"));
     }
@@ -4195,6 +4216,7 @@ mod tests {
     #[test]
     fn test_get_alerts_modified_since_includes_updated_alert() {
         let (env, client) = setup();
+        let caller = Address::generate(&env);
         let owner = Address::generate(&env);
         let target = Address::generate(&env);
 
@@ -4207,7 +4229,7 @@ mod tests {
         client.update_alert(&owner, &id1, &vec![&env, str(&env, "rule:transfer")], &false);
 
         // Incremental sync from timestamp 500 should return only the updated alert
-        let results = client.get_alerts_modified_since(&500u64);
+        let results = client.get_alerts_modified_since(&caller, &500u64).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results.get(0).unwrap().label, str(&env, "A"));
     }
@@ -4216,6 +4238,7 @@ mod tests {
     #[test]
     fn test_get_alerts_modified_since_excludes_removed_alerts() {
         let (env, client) = setup();
+        let caller = Address::generate(&env);
         let owner = Address::generate(&env);
         let target = Address::generate(&env);
 
@@ -4225,7 +4248,7 @@ mod tests {
         client.remove_alert(&owner, &id1);
 
         // Only the surviving alert should be returned
-        let results = client.get_alerts_modified_since(&0u64);
+        let results = client.get_alerts_modified_since(&caller, &0u64).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results.get(0).unwrap().label, str(&env, "B"));
     }
@@ -4234,6 +4257,7 @@ mod tests {
     #[test]
     fn test_get_alerts_modified_since_boundary_inclusive() {
         let (env, client) = setup();
+        let caller = Address::generate(&env);
         let owner = Address::generate(&env);
         let target = Address::generate(&env);
 
@@ -4241,11 +4265,11 @@ mod tests {
         client.register_alert(&owner, &target, &str(&env, "Boundary"), &hash64(&env), &vec![&env, str(&env, "rule:transfer")], &None);
 
         // since == updated_at should be inclusive
-        let results = client.get_alerts_modified_since(&42u64);
+        let results = client.get_alerts_modified_since(&caller, &42u64).unwrap();
         assert_eq!(results.len(), 1);
 
         // since == updated_at + 1 should exclude it
-        let results_after = client.get_alerts_modified_since(&43u64);
+        let results_after = client.get_alerts_modified_since(&caller, &43u64).unwrap();
         assert_eq!(results_after.len(), 0);
     }
 

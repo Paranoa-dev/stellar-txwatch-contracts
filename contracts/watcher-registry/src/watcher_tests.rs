@@ -165,7 +165,7 @@ fn is_watcher_authorized_at_true_when_no_expiry_is_set() {
 fn is_watcher_authorized_at_respects_the_expiry_boundary() {
     let (env, client, admin) = setup();
     let watcher = Address::generate(&env);
-    client.register_watcher(&admin, &watcher, &Some(200), &None);
+    client.register_watcher(&admin, &watcher, &None, &Some(200));
     // Inclusive boundary: at == expiry is still authorized.
     assert!(client.is_watcher_authorized_at(&watcher, &200));
     assert!(client.is_watcher_authorized_at(&watcher, &199));
@@ -195,7 +195,7 @@ fn is_watcher_authorized_at_is_independent_of_current_ledger_time() {
     let (env, client, admin) = setup();
     let watcher = Address::generate(&env);
     env.ledger().set_timestamp(100);
-    client.register_watcher(&admin, &watcher, &Some(200), &None);
+    client.register_watcher(&admin, &watcher, &None, &Some(200));
     // Current time is past expiry, but the historical query still answers for T=150.
     env.ledger().set_timestamp(10_000);
     assert!(!client.is_watcher_authorized(&watcher));
@@ -265,7 +265,7 @@ fn renew_watcher_with_none_clears_the_expiry_field() {
     let watcher = Address::generate(&env);
 
     env.ledger().set_timestamp(100);
-    client.register_watcher(&admin, &watcher, &Some(200), &None);
+    client.register_watcher(&admin, &watcher, &None, &Some(200));
     assert_eq!(
         client.get_watcher_info(&watcher).unwrap().expires_at,
         Some(200)
@@ -288,7 +288,7 @@ fn renew_watcher_with_none_then_some_rearms_the_expiry() {
     let (env, client, admin) = setup();
     let watcher = Address::generate(&env);
 
-    client.register_watcher(&admin, &watcher, &Some(100), &None);
+    client.register_watcher(&admin, &watcher, &None, &Some(100));
     client.renew_watcher(&admin, &watcher, &None);
     client.renew_watcher(&admin, &watcher, &Some(500));
 

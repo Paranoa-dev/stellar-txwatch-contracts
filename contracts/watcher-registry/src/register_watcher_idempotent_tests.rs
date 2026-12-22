@@ -26,11 +26,11 @@ fn register_same_watcher_twice_is_a_noop() {
 
     let watcher = Address::generate(&env);
 
-    client.register_watcher(&admin, &watcher);
+    client.register_watcher(&admin, &watcher, &None, &None);
     assert_eq!(client.get_watcher_count(), 1);
 
     // Second registration of the same address — must be a no-op.
-    client.register_watcher(&admin, &watcher);
+    client.register_watcher(&admin, &watcher, &None, &None);
 
     assert_eq!(client.get_watcher_count(), 1);
 

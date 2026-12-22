@@ -30,8 +30,8 @@ fn batch_remove_skips_unregistered_address_and_removes_registered_one() {
     let watcher_b = Address::generate(&env);
     let stranger = Address::generate(&env); // never registered
 
-    client.register_watcher(&admin, &watcher_a);
-    client.register_watcher(&admin, &watcher_b);
+    client.register_watcher(&admin, &watcher_a, &None, &None);
+    client.register_watcher(&admin, &watcher_b, &None, &None);
     assert_eq!(client.get_watcher_count(), 2);
 
     let mut targets: Vec<Address> = Vec::new(&env);

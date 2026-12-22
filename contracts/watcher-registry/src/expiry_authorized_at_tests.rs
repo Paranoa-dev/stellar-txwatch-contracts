@@ -26,7 +26,7 @@ fn is_watcher_authorized_at_false_after_expires_at() {
     let (env, client, admin) = setup();
     let watcher = Address::generate(&env);
 
-    client.register_watcher(&admin, &watcher, &Some(1_000));
+    client.register_watcher(&admin, &watcher, &None, &Some(1_000));
 
     assert!(
         !client.is_watcher_authorized_at(&watcher, &1_001),
@@ -40,7 +40,7 @@ fn is_watcher_authorized_at_true_at_exact_expiry() {
     let (env, client, admin) = setup();
     let watcher = Address::generate(&env);
 
-    client.register_watcher(&admin, &watcher, &Some(1_000));
+    client.register_watcher(&admin, &watcher, &None, &Some(1_000));
 
     assert!(
         client.is_watcher_authorized_at(&watcher, &1_000),
@@ -54,7 +54,7 @@ fn is_watcher_authorized_at_true_before_expires_at() {
     let (env, client, admin) = setup();
     let watcher = Address::generate(&env);
 
-    client.register_watcher(&admin, &watcher, &Some(1_000));
+    client.register_watcher(&admin, &watcher, &None, &Some(1_000));
 
     assert!(
         client.is_watcher_authorized_at(&watcher, &999),

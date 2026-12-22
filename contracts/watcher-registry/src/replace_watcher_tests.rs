@@ -28,8 +28,8 @@ fn replace_watcher_when_new_watcher_already_registered_keeps_only_new() {
     let watcher_a = Address::generate(&env);
     let watcher_b = Address::generate(&env);
 
-    client.register_watcher(&admin, &watcher_a);
-    client.register_watcher(&admin, &watcher_b);
+    client.register_watcher(&admin, &watcher_a, &None, &None);
+    client.register_watcher(&admin, &watcher_b, &None, &None);
     assert_eq!(client.get_watcher_count(), 2);
 
     // Replace A with B — B is already present, so old A entry is removed and
