@@ -43,3 +43,46 @@ fn replace_watcher_when_new_watcher_already_registered_keeps_only_new() {
     assert!(client.is_watcher_authorized(&watcher_b));
     assert!(!client.is_watcher_authorized(&watcher_a));
 }
+
+/// #562 — replace_watcher must keep the cached watcher count in sync with the list
+///
+/// Register A and B, replace A with a fresh watcher C.
+/// The count should stay at 2 and match the list length.
+#[test]
+fn replace_watcher_with_new_watcher_updates_count() {
+    let (env, client, admin) = setup();
+
+    let watcher_a = Address::generate(&env);
+    let watcher_b = Address::generate(&env);
+    let watcher_c = Address::generate(&env);
+
+    client.register_watcher(&admin, &watcher_a, &None, &None);
+    client.register_watcher(&admin, &watcher_b, &None, &None);
+    assert_eq!(client.get_watcher_count(), 2);
+
+    client.replace_watcher(&admin, &watcher_a, &watcher_c);
+
+    assert_eq!(client.get_watcher_count(), 2);
+    assert_eq!(client.get_watchers().len(), 2);
+    assert!(client.is_watcher_authorized(&watcher_b));
+    assert!(client.is_watcher_authorized(&watcher_c));
+    assert!(!client.is_watcher_authorized(&watcher_a));
+}
+
+/// #562 — replacing with an already-registered watcher decrements the count
+#[test]
+fn replace_watcher_with_existing_watcher_updates_count() {
+    let (env, client, admin) = setup();
+
+    let watcher_a = Address::generate(&env);
+    let watcher_b = Address::generate(&env);
+
+    client.register_watcher(&admin, &watcher_a, &None, &None);
+    client.register_watcher(&admin, &watcher_b, &None, &None);
+    assert_eq!(client.get_watcher_count(), 2);
+
+    client.replace_watcher(&admin, &watcher_a, &watcher_b);
+
+    assert_eq!(client.get_watcher_count(), 1);
+    assert_eq!(client.get_watchers().len(), 1);
+}

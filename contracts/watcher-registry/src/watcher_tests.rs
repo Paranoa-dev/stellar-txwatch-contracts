@@ -337,3 +337,36 @@ fn renew_watcher_with_none_then_some_rearms_the_expiry() {
     env.ledger().set_timestamp(501);
     assert!(!client.is_watcher_authorized(&watcher));
 }
+
+// ── #565: set_paused is idempotent and emits no event on no-op ─────────────
+
+#[test]
+fn set_paused_emits_event_only_when_the_flag_changes() {
+    let (env, client, admin) = setup();
+
+    let pause_topic = (Symbol::new(&env, "watcher"), Symbol::new(&env, "pause"));
+    let unpause_topic = (Symbol::new(&env, "watcher"), Symbol::new(&env, "unpause"));
+
+    let count_events = |topic: &(Symbol, Symbol)| {
+        env.events()
+            .all()
+            .iter()
+            .filter(|event| event.topics == topic.clone().into_val(&env))
+            .count()
+    };
+
+    // First pause: flag changes false -> true, so one pause event is emitted.
+    client.set_paused(&admin, &true);
+    assert!(client.is_paused());
+    assert_eq!(count_events(&pause_topic), 1);
+
+    // Second pause: flag is already true, so no additional event is emitted.
+    client.set_paused(&admin, &true);
+    assert!(client.is_paused());
+    assert_eq!(count_events(&pause_topic), 1);
+
+    // Unpause: flag changes true -> false, so one unpause event is emitted.
+    client.set_paused(&admin, &false);
+    assert!(!client.is_paused());
+    assert_eq!(count_events(&unpause_topic), 1);
+}

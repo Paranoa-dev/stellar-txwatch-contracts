@@ -259,14 +259,15 @@ impl WatcherRegistry {
         admin.require_auth();
         guards::assert_admin(&env, &admin)?;
 
-        let current = storage::is_paused(&env);
-        if current != paused {
-            storage::set_paused(&env, paused);
-            env.events().publish(
-                (symbol_short!("admin"), symbol_short!("pause")),
-                paused,
-            );
+        if storage::is_paused(&env) == paused {
+            return Ok(());
         }
+
+        storage::set_paused(&env, paused);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("pause")),
+            paused,
+        );
         Ok(())
     }
 
@@ -711,20 +712,22 @@ impl WatcherRegistry {
     #[must_use]
     pub fn is_watcher_authorized(env: Env, watcher: Address) -> bool {
         let now = env.ledger().timestamp();
+        let authorized = storage::is_watcher_authorized_at(&env, &watcher, now);
         // Lazy expiry event: if the watcher is registered but its TTL has
         // passed, emit watcher.expired once so indexers get a clean signal.
-        if let Some(info) = storage::load_info(&env, &watcher) {
-            if let Some(exp) = info.expires_at {
-                if now > exp {
-                    env.events().publish(
-                        (symbol_short!("watcher"), symbol_short!("expired")),
-                        watcher.clone(),
-                    );
-                    return false;
+        if !authorized {
+            if let Some(info) = storage::load_info(&env, &watcher) {
+                if let Some(exp) = info.expires_at {
+                    if now > exp {
+                        env.events().publish(
+                            (symbol_short!("watcher"), symbol_short!("expired")),
+                            watcher,
+                        );
+                    }
                 }
             }
         }
-        storage::is_watcher_authorized_at(&env, &watcher, now)
+        authorized
     }
 
     /// Check whether `watcher` was (or is) authorized at the timestamp `at` (#424).
@@ -811,7 +814,8 @@ impl WatcherRegistry {
 
     /// Check whether a given address is an admin of the registry.
     ///
-    /// Returns `false` (not an error) if the contract has not been initialized.
+    /// Returns `false` (not an error) if the contract has not been initialized,
+    /// consistent with [`get_admins`], which returns an empty vec in that state.
     /// Read-only entrypoint, requires no authorization.
     #[must_use]
     pub fn is_admin(env: Env, address: Address) -> bool {
@@ -820,13 +824,12 @@ impl WatcherRegistry {
 
     /// Get all current admin addresses.
     ///
-    /// # Errors
-    /// [`ContractError::NotInitialized`] before `initialize`.
-    pub fn get_admins(env: Env) -> Result<Vec<Address>, ContractError> {
-        if !env.storage().instance().has(&DataKey::Admins) {
-            return Err(ContractError::NotInitialized);
-        }
-        Ok(storage::load_admins(&env))
+    /// Returns an empty vec (not an error) if the contract has not been
+    /// initialized, consistent with [`is_admin`], which returns `false` in that
+    /// state. Use [`is_initialized`] to distinguish an uninitialised contract
+    /// from one with no admins.
+    pub fn get_admins(env: Env) -> Vec<Address> {
+        storage::load_admins(&env)
     }
 
     /// Get the primary admin address (first in the admin set).
@@ -1203,7 +1206,7 @@ mod tests {
             ContractError::AlreadyInitialized
         );
         assert!(client.is_initialized());
-        assert_eq!(client.get_admins().unwrap(), vec![&env, admin]);
+        assert_eq!(client.get_admins(), vec![&env, admin]);
     }
 
     // 7. Edge case — get_watchers returns empty before any registration
@@ -1320,10 +1323,9 @@ mod tests {
             client.try_get_admin().unwrap_err().unwrap(),
             ContractError::NotInitialized
         );
-        assert_eq!(
-            client.try_get_admins().unwrap_err().unwrap(),
-            ContractError::NotInitialized
-        );
+        // get_admins is consistent with is_admin: empty / false, no error.
+        assert_eq!(client.get_admins().len(), 0);
+        assert!(!client.is_admin(&Address::generate(&env)));
     }
 
     // 11. get_admin panics with NotInitialized when contract is not initialized
@@ -1436,7 +1438,7 @@ mod tests {
         client.add_admin(&admin, &second_admin);
         client.add_admin(&admin, &second_admin);
 
-        assert_eq!(client.get_admins().unwrap().len(), 2);
+        assert_eq!(client.get_admins().len(), 2);
         assert!(client.is_admin(&admin));
         assert!(client.is_admin(&second_admin));
     }
@@ -1486,7 +1488,7 @@ mod tests {
             client.try_remove_admin(&admin, &stranger).unwrap_err().unwrap(),
             ContractError::NotAdmin
         );
-        assert_eq!(client.get_admins().unwrap().len(), 2);
+        assert_eq!(client.get_admins().len(), 2);
     }
 
     // remove_admin — self-removal succeeds when another admin remains
@@ -1517,7 +1519,7 @@ mod tests {
 
         client.add_admin(&admin, &second_admin);
 
-        let admins = client.get_admins().unwrap();
+        let admins = client.get_admins();
         assert_eq!(admins.len(), 2);
         assert_eq!(admins, vec![&env, admin.clone(), second_admin.clone()]);
     }
@@ -1696,6 +1698,23 @@ mod tests {
         );
     }
 
+    // 30b. expired watchers are rejected by is_watcher_authorized (#563)
+    #[test]
+    fn test_is_watcher_authorized_rejects_expired() {
+        let (env, admin, client) = setup();
+        let watcher = Address::generate(&env);
+
+        env.ledger().set_timestamp(100);
+        client.register_watcher(&admin, &watcher, &None, &Some(200));
+
+        env.ledger().set_timestamp(200);
+        assert!(client.is_watcher_authorized(&watcher));
+
+        env.ledger().set_timestamp(201);
+        assert!(!client.is_watcher_authorized(&watcher));
+        assert!(!client.is_watcher_authorized_at(&watcher, &201));
+    }
+
     // 31. capacity event threshold behaviour
     #[test]
     fn test_capacity_event_not_emitted_below_threshold() {
@@ -1820,6 +1839,7 @@ mod tests {
         assert!(!client.is_authorized(&old));
         assert!(client.is_authorized(&new));
         assert_eq!(client.get_watcher_count(), 1);
+        assert_eq!(client.get_all_watchers().len(), 1);
         assert_eq!(client.get_watcher_registered_at(&old), None);
     }
 
@@ -1873,6 +1893,7 @@ mod tests {
         assert!(!client.is_authorized(&old));
         assert!(client.is_authorized(&new));
         assert_eq!(client.get_watcher_count(), 2);
+        assert_eq!(client.get_all_watchers().len(), 2);
     }
 
     // 38. replace_watcher emits watcher.remove and watcher.replace events
@@ -1985,7 +2006,7 @@ mod tests {
         let (_, unpause_topics, _) = env.events().all().last().unwrap();
         assert_eq!(
             unpause_topics,
-            (symbol_short!("admin"), symbol_short!("unpause")).into_val(&env)
+            (symbol_short!("admin"), symbol_short!("pause")).into_val(&env)
         );
     }
 

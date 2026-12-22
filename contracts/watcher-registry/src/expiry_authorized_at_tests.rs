@@ -5,7 +5,10 @@
 
 #![cfg(test)]
 
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger},
+    Address, Env,
+};
 
 use crate::{WatcherRegistry, WatcherRegistryClient};
 
@@ -75,5 +78,33 @@ fn is_watcher_authorized_at_false_for_unregistered_watcher() {
     assert!(
         !client.is_watcher_authorized_at(&stranger, &1_001),
         "unregistered watcher must never be authorized at any timestamp"
+    );
+}
+
+/// `is_watcher_authorized` must respect `expires_at` using the current ledger
+/// timestamp: authorized before and at expiry, unauthorized after expiry (#563).
+#[test]
+fn is_watcher_authorized_respects_expires_at_with_ledger_time() {
+    let (env, client, admin) = setup();
+    let watcher = Address::generate(&env);
+
+    client.register_watcher(&admin, &watcher, &None, &Some(1_000));
+
+    env.ledger().set_timestamp(999);
+    assert!(
+        client.is_watcher_authorized(&watcher),
+        "watcher must be authorized before expires_at"
+    );
+
+    env.ledger().set_timestamp(1_000);
+    assert!(
+        client.is_watcher_authorized(&watcher),
+        "watcher must still be authorized at the exact expires_at timestamp"
+    );
+
+    env.ledger().set_timestamp(1_001);
+    assert!(
+        !client.is_watcher_authorized(&watcher),
+        "watcher with expires_at=1000 must not be authorized at timestamp 1001"
     );
 }
