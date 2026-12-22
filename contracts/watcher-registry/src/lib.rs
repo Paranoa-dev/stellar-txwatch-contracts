@@ -970,6 +970,42 @@ impl WatcherRegistry {
         count
     }
 
+    // ── Issue #587: list_expired_watchers ────────────────────────────────────
+
+    /// Return the addresses of all registered watchers whose `expires_at`
+    /// timestamp is strictly in the past (#587).
+    ///
+    /// "Expired" means the watcher has an `expires_at` value that is less than
+    /// `env.ledger().timestamp()` at the time of this call.  Watchers with no
+    /// expiry set (`expires_at == None`) are never included.
+    ///
+    /// This lets admins identify watchers that are no longer authorized without
+    /// scanning the full registry off-chain, and invoke `remove_watcher` or
+    /// `batch_remove_watchers` to clean them up proactively.
+    ///
+    /// Read-only, no auth required. Works while paused.
+    ///
+    /// # Returns
+    /// A `Vec<Address>` containing the addresses of every expired watcher, in
+    /// registration order. Returns an empty vec when no watchers have expired.
+    #[must_use]
+    pub fn list_expired_watchers(env: Env) -> Vec<Address> {
+        let now = env.ledger().timestamp();
+        let watchers = storage::load_watchers(&env);
+        let mut expired: Vec<Address> = vec![&env];
+        for i in 0..watchers.len() {
+            let addr = watchers.get(i).unwrap();
+            if let Some(info) = storage::load_info(&env, &addr) {
+                if let Some(exp) = info.expires_at {
+                    if exp < now {
+                        expired.push_back(addr);
+                    }
+                }
+            }
+        }
+        expired
+    }
+
     // ── Internal helpers ─────────────────────────────────────────────────────
 
     /// Emit a `("watcher", "capacity")` event when the watcher count reaches
@@ -1079,6 +1115,9 @@ mod register_watcher_idempotent_tests;
 
 #[cfg(test)]
 mod renew_all_watchers_tests;
+
+#[cfg(test)]
+mod list_expired_watchers_tests;
 
 #[cfg(test)]
 mod tests {

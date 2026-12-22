@@ -75,6 +75,15 @@ mod bump_next_id_tests;
 #[cfg(test)]
 mod contract_index_cleanup_tests;
 
+#[cfg(test)]
+mod clone_alert_tests;
+
+#[cfg(test)]
+mod set_alert_tags_tests;
+
+#[cfg(test)]
+mod alert_history_count_tests;
+
 // ── TTL constants ─────────────────────────────────────────────────────────────
 
 /// Default TTL applied to persistent storage entries on every write.
@@ -219,6 +228,7 @@ pub enum ContractError {
 /// Stored under [`DataKey::Alert`] with a default TTL of [`DEFAULT_TTL`] ledgers
 /// (~7 days). Use [`AlertRegistry::bump_alert`] to extend up to [`MAX_TTL`].
 /// See `docs/ttl.md` for expiry details.
+
 /// Alert counts for one owner, returned by [`AlertRegistry::get_alert_summary`].
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -261,6 +271,15 @@ pub struct AlertConfig {
     /// Optional free-form operator annotation, e.g. a runbook link or ticket
     /// number (max 256 bytes). Not indexed on-chain (#596).
     pub note: Option<String>,
+    /// Number of times this alert has been mutated since registration (#589).
+    ///
+    /// Initialized to `0` when the alert is first registered. Incremented by
+    /// every call that modifies the alert configuration: `update_alert`,
+    /// `set_alert_active`, `update_webhook`, `propose_webhook`,
+    /// `confirm_webhook`, `cancel_webhook_proposal`, `update_label`,
+    /// `update_tags`, `set_alert_tags`, and `update_target_contract`.
+    /// Admin mutations (`pause_alert`, `unpause_alert`) also count.
+    pub update_count: u32,
 }
 
 /// Registry-wide statistics returned by [`AlertRegistry::get_registry_stats`].
@@ -654,6 +673,7 @@ impl AlertRegistry {
             pending_webhook_hash: None,
             tags,
             note: None,
+            update_count: 0,
         };
 
         write_persistent(&env, &DataKey::Alert(id), &config);
@@ -760,6 +780,7 @@ impl AlertRegistry {
                 pending_webhook_hash: None,
                 tags: None,
                 note: None,
+                update_count: 0,
             };
             write_persistent(&env, &DataKey::Alert(id), &config);
             write_persistent(&env, &DataKey::AlertActive(id), &true);
@@ -811,6 +832,7 @@ impl AlertRegistry {
             .ok_or(ContractError::AlertNotFound)?;
         config.active = active;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
         write_persistent(&env, &DataKey::Alert(config_id), &config);
         write_persistent(&env, &DataKey::AlertActive(config_id), &active);
         env.events().publish(
@@ -848,6 +870,7 @@ impl AlertRegistry {
         config.rules = rules;
         config.active = active;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         write_persistent(&env, &DataKey::Alert(config_id), &config);
         // Keep the cheap AlertActive flag in sync with the full config.
@@ -904,6 +927,7 @@ impl AlertRegistry {
 
         config.active = active;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         env.storage()
             .persistent()
@@ -966,6 +990,7 @@ impl AlertRegistry {
 
         config.webhook_hash = webhook_hash;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         write_persistent(&env, &DataKey::Alert(config_id), &config);
         env.storage()
@@ -1042,6 +1067,7 @@ impl AlertRegistry {
 
         config.pending_webhook_hash = Some(new_webhook_hash);
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         write_persistent(&env, &DataKey::Alert(config_id), &config);
 
@@ -1093,6 +1119,7 @@ impl AlertRegistry {
 
         config.webhook_hash = pending;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         write_persistent(&env, &DataKey::Alert(config_id), &config);
 
@@ -1151,6 +1178,7 @@ impl AlertRegistry {
 
         config.pending_webhook_hash = None;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         write_persistent(&env, &DataKey::Alert(config_id), &config);
 
@@ -1199,6 +1227,7 @@ impl AlertRegistry {
 
         config.label = label;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         write_persistent(&env, &DataKey::Alert(config_id), &config);
         env.storage().persistent().extend_ttl(&DataKey::OwnerIndex(config.owner.clone()), DEFAULT_TTL, DEFAULT_TTL);
@@ -1871,6 +1900,7 @@ impl AlertRegistry {
         let old_target = config.target_contract.clone();
         config.target_contract = new_target.clone();
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
 
         write_persistent(&env, &DataKey::Alert(config_id), &config);
 
@@ -1947,6 +1977,7 @@ impl AlertRegistry {
         Self::validate_tags(&tags)?;
         config.tags = tags;
         config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
         write_persistent(&env, &DataKey::Alert(config_id), &config);
         env.events().publish(
             (symbol_short!("alert"), symbol_short!("tags")),
@@ -2213,6 +2244,174 @@ impl AlertRegistry {
         );
 
         Ok(configs)
+    }
+
+    // ── Issue #589: alert history count ──────────────────────────────────────
+
+    /// Return the number of times alert `config_id` has been mutated since
+    /// registration (#589).
+    ///
+    /// Returns the `update_count` field of the stored [`AlertConfig`].  The
+    /// counter starts at `0` on registration and is incremented by every
+    /// entrypoint that modifies the alert (see field documentation on
+    /// [`AlertConfig`]).  Returns `0` when the alert does not exist or has
+    /// expired, to match the behaviour of other nullable reads in this registry.
+    ///
+    /// Read-only, no auth required.
+    #[must_use]
+    pub fn get_alert_history_count(env: Env, config_id: u64) -> u32 {
+        env.storage()
+            .persistent()
+            .get::<_, AlertConfig>(&DataKey::Alert(config_id))
+            .map(|cfg| cfg.update_count)
+            .unwrap_or(0)
+    }
+
+    // ── Issue #588: set_alert_tags ────────────────────────────────────────────
+
+    /// Set or clear the tags of an existing alert without touching any other
+    /// field (#588).
+    ///
+    /// This is a focused alternative to [`update_tags`] / [`update_alert`] for
+    /// callers that only want to re-tag an alert for dashboard organisation.
+    /// Passing `None` clears all tags. Validation follows the same rules as
+    /// `register_alert` (at most [`MAX_TAGS`] tags, each at most
+    /// [`MAX_TAG_BYTES`] bytes).
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `caller`, who must be the
+    /// original owner of the alert.
+    ///
+    /// # Errors
+    /// [`ContractError::ContractPaused`] while paused;
+    /// [`ContractError::AlertNotFound`] if `config_id` does not exist;
+    /// [`ContractError::Unauthorized`] if `caller` is not the alert owner;
+    /// [`ContractError::TooManyTags`] / [`ContractError::TagTooLong`] on
+    /// invalid tag input.
+    ///
+    /// # Events
+    /// Emits `("alert", "tags")` with data `(config_id, caller)`.
+    pub fn set_alert_tags(
+        env: Env,
+        caller: Address,
+        config_id: u64,
+        tags: Option<Vec<String>>,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        Self::assert_not_paused(&env)?;
+
+        let mut config: AlertConfig = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Alert(config_id))
+            .ok_or(ContractError::AlertNotFound)?;
+
+        Self::assert_owner(&config, &caller)?;
+        Self::validate_tags(&tags)?;
+
+        config.tags = tags;
+        config.updated_at = env.ledger().timestamp();
+        config.update_count = config.update_count.saturating_add(1);
+
+        write_persistent(&env, &DataKey::Alert(config_id), &config);
+        env.events().publish(
+            (symbol_short!("alert"), symbol_short!("tags")),
+            (config_id, caller),
+        );
+        Ok(())
+    }
+
+    // ── Issue #586: clone_alert ───────────────────────────────────────────────
+
+    /// Duplicate an existing alert under a new ID, optionally overriding the
+    /// label (#586).
+    ///
+    /// All fields — webhook hash, rules, target contract, and tags — are copied
+    /// from the source alert.  The new alert is registered as owned by `caller`
+    /// (not necessarily the owner of the source alert), starts active, and has
+    /// its `update_count` reset to `0`.  The per-owner alert limit is checked
+    /// for `caller` before the write.
+    ///
+    /// # Auth
+    /// Requires a valid Stellar auth signature from `caller`.
+    ///
+    /// # Arguments
+    /// * `caller`         — Address that will own the cloned alert.
+    /// * `source_id`      — ID of the alert to duplicate.
+    /// * `label_override` — When `Some`, the clone uses this label instead of
+    ///                      the source's label.  When `None`, the source label
+    ///                      is copied verbatim.
+    ///
+    /// # Returns
+    /// The new alert's numeric ID.
+    ///
+    /// # Errors
+    /// [`ContractError::ContractPaused`] while paused;
+    /// [`ContractError::AlertNotFound`] if `source_id` does not exist or has
+    /// expired;
+    /// [`ContractError::LabelTooLong`] if `label_override` exceeds 128 bytes;
+    /// [`ContractError::OwnerAlertLimitExceeded`] if `caller` has reached the
+    /// per-owner cap.
+    ///
+    /// # Events
+    /// Emits `("alert", "register")` with data `(new_id, caller, target_contract)`
+    /// and then `("alert", "clone")` with data `(source_id, new_id, caller)`.
+    pub fn clone_alert(
+        env: Env,
+        caller: Address,
+        source_id: u64,
+        label_override: Option<String>,
+    ) -> Result<u64, ContractError> {
+        caller.require_auth();
+        Self::assert_not_paused(&env)?;
+
+        let source: AlertConfig = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Alert(source_id))
+            .ok_or(ContractError::AlertNotFound)?;
+
+        // Validate the override label (if provided) before allocating an ID.
+        if let Some(ref lbl) = label_override {
+            Self::validate_label(lbl)?;
+        }
+
+        Self::assert_per_owner_limit(&env, &caller)?;
+
+        let new_label = label_override.unwrap_or_else(|| source.label.clone());
+        let now = env.ledger().timestamp();
+        let new_id = Self::next_id(&env)?;
+
+        let clone_config = AlertConfig {
+            label: new_label,
+            webhook_hash: source.webhook_hash.clone(),
+            rules: source.rules.clone(),
+            owner: caller.clone(),
+            target_contract: source.target_contract.clone(),
+            created_at: now,
+            updated_at: now,
+            active: true,
+            pending_webhook_hash: None,
+            tags: source.tags.clone(),
+            note: None,
+            update_count: 0,
+        };
+
+        write_persistent(&env, &DataKey::Alert(new_id), &clone_config);
+        write_persistent(&env, &DataKey::AlertActive(new_id), &true);
+        Self::push_owner_index(&env, &caller, new_id)?;
+        Self::push_contract_index(&env, &source.target_contract, new_id)?;
+
+        env.events().publish(
+            (symbol_short!("alert"), symbol_short!("register")),
+            (new_id, caller.clone(), source.target_contract.clone()),
+        );
+        env.events().publish(
+            (symbol_short!("alert"), symbol_short!("clone")),
+            (source_id, new_id, caller),
+        );
+
+        Ok(new_id)
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────────
