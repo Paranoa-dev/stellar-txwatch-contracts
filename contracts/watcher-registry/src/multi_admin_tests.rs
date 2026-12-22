@@ -87,3 +87,31 @@ fn second_admin_can_remove_first_admin() {
     assert_eq!(admins.len(), 1);
     assert_eq!(admins.get(0).unwrap(), second);
 }
+
+/// Before `initialize` is called, `get_admins` and `is_admin` must agree on the
+/// uninitialised state: `get_admins` returns an empty set without error and
+/// `is_admin` returns `false` without error (#564).
+#[test]
+fn uninitialized_get_admins_and_is_admin_are_consistent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(WatcherRegistry, ());
+    let client = WatcherRegistryClient::new(&env, &contract_id);
+    let candidate = Address::generate(&env);
+
+    let admins = client.get_admins();
+    assert_eq!(
+        admins.len(),
+        0,
+        "uninitialised contract must report an empty admin set"
+    );
+    assert!(
+        !admins.contains(&candidate),
+        "no address may be an admin before initialization"
+    );
+
+    assert!(
+        !client.is_admin(&candidate),
+        "is_admin must return false before initialization"
+    );
+}

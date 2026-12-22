@@ -112,7 +112,13 @@ pub fn is_paused(env: &Env) -> bool {
 }
 
 /// Set or clear the paused flag.
+///
+/// Idempotent: setting the flag to its current value is a no-op and does not
+/// touch storage or extend the instance TTL.
 pub fn set_paused(env: &Env, paused: bool) {
+    if is_paused(env) == paused {
+        return;
+    }
     env.storage().instance().set(&DataKey::Paused, &paused);
     extend_instance_ttl(env);
 }
