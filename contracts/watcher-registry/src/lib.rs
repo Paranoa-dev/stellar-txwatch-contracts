@@ -702,9 +702,28 @@ impl WatcherRegistry {
     /// watcher whose expiry has passed is rejected exactly like an unregistered
     /// address. Read-only, no auth, works while paused: `AlertRegistry` calls
     /// this to gate its reads.
+    ///
+    /// Lazy expiry signalling (#581): the first call to this function after a
+    /// watcher's `expires_at` passes emits a `("watcher", "expired")` event
+    /// with data `watcher: Address`. Downstream indexers can listen for this
+    /// event as a clean on-chain signal that the TTL has lapsed, without
+    /// needing a proactive cron job.
     #[must_use]
     pub fn is_watcher_authorized(env: Env, watcher: Address) -> bool {
         let now = env.ledger().timestamp();
+        // Lazy expiry event: if the watcher is registered but its TTL has
+        // passed, emit watcher.expired once so indexers get a clean signal.
+        if let Some(info) = storage::load_info(&env, &watcher) {
+            if let Some(exp) = info.expires_at {
+                if now > exp {
+                    env.events().publish(
+                        (symbol_short!("watcher"), symbol_short!("expired")),
+                        watcher.clone(),
+                    );
+                    return false;
+                }
+            }
+        }
         storage::is_watcher_authorized_at(&env, &watcher, now)
     }
 
@@ -955,6 +974,9 @@ mod capacity_warn_tests;
 
 #[cfg(test)]
 mod expiry_authorized_at_tests;
+
+#[cfg(test)]
+mod watcher_expired_event_tests;
 
 #[cfg(test)]
 mod multi_admin_tests;
