@@ -8,7 +8,9 @@
 
 use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, Vec};
 
-use crate::{AlertInput, AlertRegistry, AlertRegistryClient, ContractError, MAX_TAGS};
+use crate::{
+    AlertInput, AlertRegistry, AlertRegistryClient, ContractError, MAX_TAG_BYTES, MAX_TAGS,
+};
 
 fn setup() -> (Env, AlertRegistryClient<'static>) {
     let env = Env::default();
@@ -106,6 +108,43 @@ fn batch_rejects_whole_batch_when_one_entry_has_bad_tags() {
     );
 
     assert_eq!(res, Err(Ok(ContractError::TooManyTags)));
+    // Validation runs before any write, so the valid first entry was not stored.
+    assert_eq!(client.get_alert_count(), 0);
+}
+
+#[test]
+fn batch_rejects_tag_longer_than_max_bytes() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let target = Address::generate(&env);
+
+    let long_tag = String::from_str(&env, &"x".repeat((MAX_TAG_BYTES + 1) as usize));
+    let res = client.try_batch_register_alerts(
+        &owner,
+        &vec![&env, input(&env, &target, Some(vec![&env, long_tag]))],
+    );
+
+    assert_eq!(res, Err(Ok(ContractError::TagTooLong)));
+    assert_eq!(client.get_alert_count(), 0);
+}
+
+#[test]
+fn batch_rejects_whole_batch_when_later_entry_has_too_long_tag() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let target = Address::generate(&env);
+
+    let long_tag = String::from_str(&env, &"x".repeat((MAX_TAG_BYTES + 1) as usize));
+    let res = client.try_batch_register_alerts(
+        &owner,
+        &vec![
+            &env,
+            input(&env, &target, Some(vec![&env, String::from_str(&env, "ok")])),
+            input(&env, &target, Some(vec![&env, long_tag])),
+        ],
+    );
+
+    assert_eq!(res, Err(Ok(ContractError::TagTooLong)));
     // Validation runs before any write, so the valid first entry was not stored.
     assert_eq!(client.get_alert_count(), 0);
 }

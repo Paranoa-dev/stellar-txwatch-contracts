@@ -76,6 +76,32 @@ fn test_propose_webhook_rejects_hash_longer_than_64() {
 }
 
 #[test]
+fn test_propose_webhook_rejects_empty_hash() {
+    let (env, client) = setup();
+    let owner = Address::generate(&env);
+    let target = Address::generate(&env);
+    let id = client.register_alert(
+        &owner,
+        &target,
+        &str(&env, "A"),
+        &hash64(&env),
+        &vec![&env, str(&env, "rule:transfer")],
+        &None,
+    );
+    let empty = str(&env, "");
+    assert_eq!(empty.len(), 0);
+
+    assert_eq!(
+        client
+            .try_propose_webhook(&owner, &id, &empty)
+            .unwrap_err()
+            .unwrap(),
+        ContractError::InvalidWebhookHash
+    );
+    assert!(client.get_alert(&id).unwrap().pending_webhook_hash.is_none());
+}
+
+#[test]
 fn test_propose_webhook_accepts_valid_64_hash() {
     let (env, client) = setup();
     let owner = Address::generate(&env);
