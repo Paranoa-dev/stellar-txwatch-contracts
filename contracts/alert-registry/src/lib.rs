@@ -831,7 +831,7 @@ impl AlertRegistry {
             }
             Self::validate_label(&input.label)?;
             Self::validate_rules(&env, &input.rules)?;
-            // Batch entries go through the same tag limits as register_alert (#617).
+            // Batch entries go through the same tag limits as register_alert (#568, #617).
             Self::validate_tags(&input.tags)?;
         }
         Self::assert_per_owner_limit_for(&env, &caller, inputs.len())?;
@@ -1129,14 +1129,13 @@ impl AlertRegistry {
         note: Option<String>,
     ) -> Result<(), ContractError> {
         caller.require_auth();
-        if let Some(n) = &note {
-            Self::validate_label(n)?;
-        }
-
         // Validate before staging: an invalid pending hash would otherwise be
-        // promoted by `confirm_webhook` and break off-chain watcher delivery (#444).
+        // promoted by `confirm_webhook` and break off-chain watcher delivery (#444, #569).
         if new_webhook_hash.len() != 64 {
             return Err(ContractError::InvalidWebhookHash);
+        }
+        if let Some(n) = &note {
+            Self::validate_label(n)?;
         }
 
         let mut config: AlertConfig = env
@@ -1344,6 +1343,8 @@ impl AlertRegistry {
 
         Self::assert_owner(&config, &caller)?;
         Self::remove_alert_record(&env, &config, config_id, &caller, Removal::ByOwner);
+        // #567: the shared removal path prunes both OwnerIndex and ContractIndex
+        // so `get_alerts_for_contract` never returns ghost IDs.
         Ok(())
     }
 
@@ -1469,8 +1470,9 @@ impl AlertRegistry {
         Self::assert_not_paused(&env)?;
         // Extends all four related entries, so the owner index cannot expire while the alert
         // is still live and make it disappear from `get_alerts_by_owner` (#254).
-        // Clamp the requested TTL to the protocol maximum.
-        let effective_ttl = ttl.min(MAX_TTL);
+        // Clamp the requested TTL to the protocol maximum (#566).
+        let capped = ttl.min(MAX_TTL);
+        let effective_ttl = capped;
 
         let config: AlertConfig = env
             .storage()
