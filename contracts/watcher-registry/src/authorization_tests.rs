@@ -73,7 +73,7 @@ fn expired_watcher_is_rejected_and_live_one_is_kept() {
 
     let expiring = Address::generate(&env);
     let lasting = Address::generate(&env);
-    client.register_watcher(&admin, &expiring, &Some(2_000), &None);
+    client.register_watcher(&admin, &expiring, &None, &Some(2_000));
     client.register_watcher(&admin, &lasting, &None, &None);
 
     assert!(client.is_watcher_authorized(&expiring));
