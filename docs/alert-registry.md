@@ -627,7 +627,12 @@ Events: `("admin", "add")`, `("admin", "remove")`. `transfer_admin` is deprecate
 ### `transfer_alert_ownership`
 `transfer_alert_ownership(owner, config_id, new_owner)` moves an alert between owners, updating both owner
 indexes and `updated_at`. Fails with `OwnerAlertLimitExceeded` if the new owner is at their limit.
+Requires auth from **both** the current owner and the new owner to prevent griefing (#583).
 Emits `("alert", "transfer")`.
+
+The per-(owner, tag) index is also migrated: every `TagIndex(old_owner, tag)` entry is updated to
+`TagIndex(new_owner, tag)`. The rule index and per-contract alert counter are keyed by rule descriptor and
+target contract respectively, so neither changes on ownership transfer.
 
 ### Tags: `register_alert(..., tags)` / `update_tags`
 `AlertConfig.tags: Option<Vec<String>>` — at most 10 tags of at most 32 bytes each (`TooManyTags`, `TagTooLong`).
@@ -705,3 +710,72 @@ Sets `active = false` on every alert owned by `caller` and returns how many were
 **Errors:** the function panics (instead of returning an error) if the contract is paused.
 
 **Events:** none emitted by this function.
+
+---
+
+### `get_alerts_by_tag` (#582)
+
+Returns the IDs of live alerts owned by `owner` and carrying `tag`.
+
+Backed by a persistent `DataKey::TagIndex(Address, String)` maintained on `register_alert`,
+`batch_register_alerts`, `update_tags`, `remove_alert`, `remove_alert_by_admin`, and
+`transfer_alert_ownership`. One index read replaces scanning the owner's alerts and filtering tags
+client-side.
+
+**Requires auth:** `caller` (must be a registered watcher when a watcher registry is configured)
+
+| Name | Type | Description |
+|---|---|---|
+| `caller` | `Address` | Caller (watcher-registry gated) |
+| `owner` | `Address` | Alert owner to filter by |
+| `tag` | `String` | Tag to filter by |
+
+**Returns:** `Result<Vec<u64>, ContractError>` — IDs of live alerts. Resolve them with `get_alert`.
+
+**Errors:** `NotAWatcher` when a watcher registry is configured and `caller` is not registered.
+
+---
+
+### `get_contract_alert_count` (#584)
+
+Returns the number of alerts registered against `target_contract` as an O(1) persistent counter.
+
+Backed by `DataKey::ContractAlertCount(Address)`, maintained on `register_alert`,
+`batch_register_alerts`, `remove_alert`, `remove_alert_by_admin`, and `update_target_contract`.
+Dashboards polling a busy contract deserialize one `u32` instead of the whole `ContractIndex` vec.
+
+The counter reflects registrations and removals, not TTL expiry. An alert that has expired
+without being removed still counts. Use `get_alert_count_for_contract` when expired entries must
+be excluded.
+
+**Read-only, no auth.**
+
+| Name | Type | Description |
+|---|---|---|
+| `target_contract` | `Address` | Contract to count alerts for |
+
+**Returns:** `u32`
+
+---
+
+### `search_alerts_by_rule` (#585)
+
+Returns a paginated list of live alert IDs whose rule list contains `rule`.
+
+Backed by a persistent `DataKey::RuleIndex(String)` maintained on `register_alert`,
+`batch_register_alerts`, `update_alert`, `remove_alert`, and `remove_alert_by_admin`.
+One index read replaces the full-registry linear scan of `get_alerts_by_rule`.
+
+`offset` and `limit` address live IDs: expired or removed IDs are skipped and never occupy a
+slot in a page. `limit` is clamped to `MAX_BATCH_SIZE` (50). Results cover every owner and every
+target contract.
+
+**Read-only, no auth.**
+
+| Name | Type | Description |
+|---|---|---|
+| `rule` | `String` | Rule descriptor, e.g. `rule:transfer` |
+| `offset` | `u32` | Zero-based start position in the live-IDs list |
+| `limit` | `u32` | Maximum IDs to return (clamped to `MAX_BATCH_SIZE`) |
+
+**Returns:** `Vec<u64>` — IDs in registration order. Resolve them with `get_alert`.
