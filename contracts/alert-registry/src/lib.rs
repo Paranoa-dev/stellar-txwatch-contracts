@@ -494,11 +494,15 @@ impl AlertRegistry {
     }
 
     /// Get the first admin address (kept for backward compatibility).
+    ///
+    /// # Errors
+    /// Returns [`ContractError::NotInitialized`] if the registry has not been
+    /// initialised (no admin is stored) (#558).
     #[must_use]
-    pub fn get_admin(env: Env) -> Address {
+    pub fn get_admin(env: Env) -> Result<Address, ContractError> {
         Self::load_admins(&env)
             .and_then(|a| a.get(0))
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized))
+            .ok_or(ContractError::NotInitialized)
     }
 
     /// Get the full admin set, or `None` if not initialized.
@@ -784,7 +788,8 @@ impl AlertRegistry {
         tags: Option<Vec<String>>,
     ) -> Result<(), ContractError> {
         let _ = target_contract;
-        Self::assert_not_paused(&env)?;
+        // Deliberately no `assert_not_paused` here: this is a fee-free dry-run
+        // and must remain usable while the registry is paused (#560).
         if webhook_hash.len() != 64 {
             return Err(ContractError::InvalidWebhookHash);
         }
@@ -5557,6 +5562,32 @@ mod tests {
         assert_eq!(c.try_remove_admin(&b, &b), Err(Ok(ContractError::LastAdmin)));
         assert_eq!(c.try_set_paused(&a, &true), Err(Ok(ContractError::Unauthorized)));
         assert_eq!(c.get_admin(), b);
+    }
+
+    #[test]
+    fn test_get_admin_returns_not_initialized_when_unset() {
+        let (env, c) = setup();
+        let _ = &env;
+        assert_eq!(c.try_get_admin(), Err(Ok(ContractError::NotInitialized)));
+    }
+
+    #[test]
+    fn test_validate_alert_input_works_while_paused() {
+        let (env, c) = setup();
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let target = Address::generate(&env);
+        c.initialize(&admin);
+        c.set_paused(&admin, &true);
+        assert!(c.is_paused());
+        c.validate_alert_input(
+            &owner,
+            &target,
+            &str(&env, "l"),
+            &hash64(&env),
+            &vec![&env, str(&env, "rule:transfer")],
+            &None,
+        );
     }
 
     #[test]

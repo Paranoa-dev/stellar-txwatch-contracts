@@ -212,6 +212,42 @@ fn is_watcher_authorized_at_false_after_removal() {
     assert!(!client.is_watcher_authorized_at(&watcher, &0));
 }
 
+// ── #559: register_watcher accepts expires_at explicitly ────────────────────
+
+#[test]
+fn register_watcher_stores_the_expiry_in_watcher_info() {
+    let (env, client, admin) = setup();
+    let watcher = Address::generate(&env);
+    client.register_watcher(&admin, &watcher, &None, &Some(500));
+
+    let info = client.get_watcher_info(&watcher).unwrap();
+    assert_eq!(info.expires_at, Some(500));
+    assert!(client.is_watcher_authorized_at(&watcher, &500));
+    assert!(!client.is_watcher_authorized_at(&watcher, &501));
+}
+
+#[test]
+fn register_watcher_and_register_watcher_with_label_store_the_same_expiry() {
+    let (env, client, admin) = setup();
+    let plain = Address::generate(&env);
+    let labelled = Address::generate(&env);
+
+    client.register_watcher(&admin, &plain, &None, &Some(750));
+    client.register_watcher_with_label(
+        &admin,
+        &labelled,
+        &None,
+        &Some(750),
+        &Symbol::new(&env, "label"),
+    );
+
+    assert_eq!(
+        client.get_watcher_info(&plain).unwrap().expires_at,
+        client.get_watcher_info(&labelled).unwrap().expires_at
+    );
+    assert_eq!(client.get_watcher_info(&plain).unwrap().expires_at, Some(750));
+}
+
 // ── #426: get_watcher_registered_at(watcher) ────────────────────────────────
 
 #[test]

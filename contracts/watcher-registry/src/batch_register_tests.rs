@@ -4,7 +4,9 @@
 
 use soroban_sdk::{testutils::Address as _, Address, Env, Vec};
 
-use crate::{ContractError, WatcherRegistry, WatcherRegistryClient, MAX_BATCH_SIZE};
+use crate::{
+    ContractError, WatcherRegistry, WatcherRegistryClient, MAX_BATCH_SIZE, MAX_WATCHERS,
+};
 
 fn setup() -> (Env, WatcherRegistryClient<'static>, Address) {
     let env = Env::default();
@@ -49,4 +51,40 @@ fn batch_register_watchers_with_exactly_max_batch_size_succeeds() {
 
     assert_eq!(added, MAX_BATCH_SIZE);
     assert_eq!(client.get_watcher_count(), MAX_BATCH_SIZE);
+}
+
+/// A batch that brings the total to exactly MAX_WATCHERS is accepted (#561).
+#[test]
+fn batch_register_watchers_up_to_exact_max_watchers_succeeds() {
+    let (env, client, admin) = setup();
+
+    let mut remaining = MAX_WATCHERS;
+    while remaining > 0 {
+        let chunk = remaining.min(MAX_BATCH_SIZE);
+        let added = client.batch_register_watchers(&admin, &batch_of(&env, chunk));
+        assert_eq!(added, chunk);
+        remaining -= chunk;
+    }
+
+    assert_eq!(client.get_watcher_count(), MAX_WATCHERS);
+}
+
+/// A batch that would bring the total to MAX_WATCHERS + 1 is rejected and
+/// leaves the registry unchanged (#561).
+#[test]
+fn batch_register_watchers_beyond_max_watchers_is_rejected() {
+    let (env, client, admin) = setup();
+
+    let mut remaining = MAX_WATCHERS;
+    while remaining > 0 {
+        let chunk = remaining.min(MAX_BATCH_SIZE);
+        client.batch_register_watchers(&admin, &batch_of(&env, chunk));
+        remaining -= chunk;
+    }
+    assert_eq!(client.get_watcher_count(), MAX_WATCHERS);
+
+    let result = client.try_batch_register_watchers(&admin, &batch_of(&env, 1));
+
+    assert_eq!(result, Err(Ok(ContractError::WatcherLimitExceeded)));
+    assert_eq!(client.get_watcher_count(), MAX_WATCHERS);
 }

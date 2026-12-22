@@ -395,7 +395,7 @@ impl WatcherRegistry {
                 added.push_back(w);
             }
         }
-        if stored.len() > MAX_WATCHERS {
+        if stored.len() >= MAX_WATCHERS {
             return Err(ContractError::WatcherLimitExceeded);
         }
 
