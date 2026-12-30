@@ -408,6 +408,10 @@ impl AlertRegistry {
             return Err(ContractError::AlreadyInitialized);
         }
         Self::set_admins(&env, &vec![&env, admin.clone()]);
+        // #572: seed the monotonic NextId counter explicitly so `get_alert_count`
+        // reads an initialized key (0) on a no-write deploy and the first alert
+        // gets ID 0 — 0 is a valid ID, not an uninitialized sentinel.
+        env.storage().instance().set(&DataKey::NextId, &0u64);
         // Emit the admin.init event on first initialisation only (#246).
         env.events().publish((symbol_short!("admin"), symbol_short!("init")), admin);
         Self::record_admin_action(&env);
@@ -962,12 +966,21 @@ impl AlertRegistry {
         write_persistent(&env, &DataKey::AlertActive(config_id), &active);
         Self::unindex_rules(&env, &old_rules, config_id);
         Self::index_rules(&env, &config.rules, config_id)?;
+        // #570: read the target contract from storage before extending the
+        // ContractIndex TTL so the TTL always tracks the stored index key even
+        // if the in-memory config diverged from storage.
+        let stored_target_contract: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Alert(config_id))
+            .map(|stored: AlertConfig| stored.target_contract)
+            .unwrap_or_else(|| config.target_contract.clone());
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::OwnerIndex(config.owner.clone()), DEFAULT_TTL, DEFAULT_TTL);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::ContractIndex(config.target_contract.clone()), DEFAULT_TTL, DEFAULT_TTL);
+            .extend_ttl(&DataKey::ContractIndex(stored_target_contract), DEFAULT_TTL, DEFAULT_TTL);
 
         env.events().publish(
             (symbol_short!("alert"), symbol_short!("update")),
@@ -2349,6 +2362,9 @@ impl AlertRegistry {
     }
 
     /// Get the total number of alerts ever registered.
+    ///
+    /// `NextId` is seeded to `0` in `initialize`; ID `0` is a valid alert ID
+    /// and a missing key also reads as `0` for compatibility (#572).
     ///
     /// This is a **monotonic counter** — it only increases and is never
     /// decremented when alerts are removed. Use [`get_active_alert_count`]
@@ -5744,4 +5760,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod removal_pending_webhook_tests;
+mod update_alert_ttl_tests;
