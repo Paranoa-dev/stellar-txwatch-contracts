@@ -966,12 +966,21 @@ impl AlertRegistry {
         write_persistent(&env, &DataKey::AlertActive(config_id), &active);
         Self::unindex_rules(&env, &old_rules, config_id);
         Self::index_rules(&env, &config.rules, config_id)?;
+        // #570: read the target contract from storage before extending the
+        // ContractIndex TTL so the TTL always tracks the stored index key even
+        // if the in-memory config diverged from storage.
+        let stored_target_contract: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Alert(config_id))
+            .map(|stored: AlertConfig| stored.target_contract)
+            .unwrap_or_else(|| config.target_contract.clone());
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::OwnerIndex(config.owner.clone()), DEFAULT_TTL, DEFAULT_TTL);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::ContractIndex(config.target_contract.clone()), DEFAULT_TTL, DEFAULT_TTL);
+            .extend_ttl(&DataKey::ContractIndex(stored_target_contract), DEFAULT_TTL, DEFAULT_TTL);
 
         env.events().publish(
             (symbol_short!("alert"), symbol_short!("update")),
@@ -5746,4 +5755,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod counter_init_tests;
+mod update_alert_ttl_tests;
